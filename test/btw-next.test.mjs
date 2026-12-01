@@ -1,0 +1,216 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { hostDir, hostDependencyPath } from './host.mjs';
+
+async function loadBtwModule() {
+  const { createJiti } = await import(pathToFileURL(hostDependencyPath('jiti', 'lib/jiti.mjs')));
+  const jiti = createJiti(import.meta.url, { fsCache: false, alias: {
+    '@earendil-works/pi-tui': hostDependencyPath('@earendil-works/pi-tui', 'dist/index.js'),
+    '@earendil-works/pi-coding-agent': path.join(hostDir, 'dist/index.js'),
+    '@earendil-works/pi-ai': hostDependencyPath('@earendil-works/pi-ai', 'dist/index.js'),
+  } });
+  return jiti.import('../extensions/btw.ts');
+}
+
+test('/btw-next argument parsing, prompt builder, display collapse, and composer matching', async () => {
+  const {
+    parseBtwNextArgs,
+    buildBtwNextPrompt,
+    displayBtwPrompt,
+    parseComposerCommand,
+    isUnknownBtwComposerCommand,
+    getComposerCommandHint,
+    resolveComposerPrefix,
+  } = await loadBtwModule();
+
+  assert.deepEqual(parseBtwNextArgs(''), { focus: '', save: false, fresh: false });
+  assert.deepEqual(parseBtwNextArgs('--new --save focus on "edge" <cases>'), {
+    focus: 'focus on "edge" <cases>',
+    save: true,
+    fresh: true,
+  });
+  // Flags inside focus text must never be swallowed or trigger reset/save.
+  assert.deepEqual(parseBtwNextArgs('check why git commit -s or --new fails'), {
+    focus: 'check why git commit -s or --new fails',
+    save: false,
+    fresh: false,
+  });
+  assert.deepEqual(parseBtwNextArgs('-- --new -s literal focus'), {
+    focus: '--new -s literal focus',
+    save: false,
+    fresh: false,
+  });
+  assert.deepEqual(parseBtwNextArgs('--new -- -s literal'), {
+    focus: '-s literal',
+    save: false,
+    fresh: true,
+  });
+
+  const plainPrompt = buildBtwNextPrompt();
+  assert.ok(plainPrompt.includes('1. 理清现状'));
+  assert.ok(plainPrompt.includes('2. 往前多想一步'));
+  assert.ok(plainPrompt.includes('3. 下一步计划'));
+  assert.ok(!plainPrompt.includes('本次重点关注：'));
+  assert.equal(displayBtwPrompt(plainPrompt), '/btw-next');
+
+  const focusedPrompt = buildBtwNextPrompt('check "concurrency" & <retry>');
+  assert.ok(focusedPrompt.includes('本次重点关注：check "concurrency" & <retry>'));
+  assert.equal(displayBtwPrompt(focusedPrompt), '/btw-next check "concurrency" & <retry>');
+
+  const syncedPrompt = `<main-session-update rounds="2" main-status="idle">\nUSER: hi\n</main-session-update>\n\n${focusedPrompt}`;
+  assert.equal(displayBtwPrompt(syncedPrompt), '↻ main session synced\n/btw-next check "concurrency" & <retry>');
+
+  // Composer support: /btw-next and short form /next both work; unknown /btw-foo is blocked.
+  assert.deepEqual(parseComposerCommand('/btw-next'), { name: 'btw-next', args: '' });
+  assert.deepEqual(parseComposerCommand('/btw-next --new check risks'), { name: 'btw-next', args: '--new check risks' });
+  assert.deepEqual(parseComposerCommand('/btw:next check risks'), { name: 'btw-next', args: 'check risks' });
+  assert.deepEqual(parseComposerCommand('/next check risks'), { name: 'btw-next', args: 'check risks' });
+  assert.equal(isUnknownBtwComposerCommand('/btw-next'), false);
+  assert.equal(isUnknownBtwComposerCommand('/btw:next'), false);
+  assert.equal(isUnknownBtwComposerCommand('/btw-foo'), true);
+  assert.deepEqual(getComposerCommandHint('/btw-').matches.map(c => c.name), ['btw-next']);
+  assert.deepEqual(getComposerCommandHint('/btw:nex').matches.map(c => c.name), ['btw-next']);
+  assert.equal(getComposerCommandHint('/btw:next focus').command.name, 'btw-next');
+  assert.deepEqual(resolveComposerPrefix('/nex'), { kind: 'run', name: 'btw-next', args: '' });
+  assert.deepEqual(resolveComposerPrefix('/btw-ne'), { kind: 'run', name: 'btw-next', args: '' });
+  assert.equal(resolveComposerPrefix('/btw:ne').kind, 'prompt', 'ambiguous between btw:new and btw:next');
+  assert.deepEqual(resolveComposerPrefix('/btw:nex'), { kind: 'run', name: 'btw-next', args: '' });
+  assert.equal(resolveComposerPrefix('/btw-n').kind, 'prompt');
+});
+
+test('/btw-next runs in BTW without polluting main session, auto-syncs open contextual thread, and honors --new', async () => {
+  const { default: extension, displayBtwPrompt } = await loadBtwModule();
+  const { initTheme, getThemeByName } = await import(pathToFileURL(path.join(hostDir, 'dist/modes/interactive/theme/theme.js')));
+  const { createAssistantMessageEventStream } = await import(pathToFileURL(hostDependencyPath('@earendil-works/pi-ai', 'dist/index.js')));
+  initTheme('dark', false);
+
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'btw-next-test-'));
+  const agentDir = path.join(directory, 'agent');
+  await fs.mkdir(agentDir);
+  const savedEnv = Object.fromEntries(['PI_CODING_AGENT_DIR', 'PI_BTW_CONTEXT'].map(key => [key, process.env[key]]));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.PI_BTW_CONTEXT;
+
+  const requests = [];
+  const mainMessages = [];
+  const model = {
+    provider: 'btw-next-test', id: 'fixture', name: 'Fixture', api: 'openai-completions',
+    baseUrl: 'http://127.0.0.1:1', reasoning: false, input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 1024,
+  };
+  const provider = {
+    baseUrl: model.baseUrl, api: model.api, apiKey: 'offline-fixture', models: [{ ...model }],
+    streamSimple(m, context) {
+      requests.push(context.messages);
+      const message = {
+        role: 'assistant', api: m.api, provider: m.provider, model: m.id,
+        content: [{ type: 'text', text: `ANALYSIS_${requests.length}` }],
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: 'stop', timestamp: Date.now(),
+      };
+      const stream = createAssistantMessageEventStream();
+      setTimeout(() => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: 'stop', message }); stream.end(message); }, 5);
+      return stream;
+    },
+  };
+
+  const commands = new Map(), events = new Map(), branch = [], sentCustom = [];
+  extension({
+    registerCommand: (name, value) => commands.set(name, value),
+    registerShortcut() {},
+    registerMessageRenderer() {},
+    on: (name, handler) => events.set(name, handler),
+    events: { emit() {} },
+    getThinkingLevel: () => 'off',
+    appendEntry: (customType, data) => branch.push({ type: 'custom', customType, data }),
+    sendMessage: (message, options) => sentCustom.push({ message, options }),
+    sendUserMessage: (content) => mainMessages.push(content),
+    getAllTools: () => [],
+    getCommands: () => [],
+  });
+
+  const mainEntries = [];
+  let leafId = null;
+  const addMain = (role, text, parentId = leafId) => {
+    const id = `main-${mainEntries.length}`;
+    const message = role === 'user'
+      ? { role, content: [{ type: 'text', text }], timestamp: Date.now() }
+      : { role, content: [{ type: 'text', text }], provider: 'main', model: 'main', api: 'openai-completions', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'stop', timestamp: Date.now() };
+    mainEntries.push({ type: 'message', id, parentId, timestamp: new Date().toISOString(), message });
+    leafId = id;
+  };
+  addMain('user', 'MAIN_INITIAL_TASK');
+  addMain('assistant', 'MAIN_INITIAL_PLAN');
+
+  const ctx = {
+    hasUI: true, mode: 'rpc', cwd: directory, model, getSystemPrompt: () => '', isIdle: () => true, isProjectTrusted: () => false,
+    sessionManager: { getBranch: () => branch, getEntries: () => mainEntries, getLeafId: () => leafId, getSessionFile: () => undefined },
+    modelRegistry: {
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'offline-fixture' }),
+      getRegisteredNativeProvider: () => undefined,
+      getRegisteredProviderConfig: () => provider,
+      getProviderAuthStatus: () => ({ source: 'models_json_key' }),
+      hasConfiguredAuth: () => true,
+      find: () => model,
+    },
+    ui: { theme: getThemeByName('dark'), notify() {}, setWidget() {} },
+  };
+
+  try {
+    await events.get('session_start')({}, ctx);
+    assert.ok(commands.has('btw-next'), '/btw-next command registered');
+
+    // 1. Existing contextual /btw turn
+    await commands.get('btw').handler('PRIOR_BTW_Q', ctx);
+    assert.equal(requests.length, 1);
+
+    // 2. Main session advances while autosnap is off
+    addMain('user', 'MAIN_NEW_PROGRESS');
+    addMain('assistant', 'MAIN_NEW_PROGRESS_REPLY');
+
+    // 3. /btw-next reuses the open contextual BTW thread AND auto-syncs the new main-session progress
+    await commands.get('btw-next').handler('check deployment risks', ctx);
+    assert.equal(requests.length, 2);
+    const req2Serialized = JSON.stringify(requests[1]);
+    assert.ok(req2Serialized.includes('PRIOR_BTW_Q') && req2Serialized.includes('ANALYSIS_1'), 'Existing contextual BTW thread preserved');
+    assert.ok(req2Serialized.includes('<main-session-update ') && req2Serialized.includes('MAIN_NEW_PROGRESS'), 'Latest main-session progress auto-synced');
+    assert.ok(req2Serialized.includes('1. 理清现状') && req2Serialized.includes('本次重点关注：check deployment risks'), 'Structured /btw-next prompt injected');
+
+    const lastUser2 = requests[1].filter(m => m.role === 'user').pop().content.map(c => c.text).join('');
+    assert.equal(displayBtwPrompt(lastUser2), '↻ main session synced\n/btw-next check deployment risks');
+
+    // Persisted btw-thread-entry stores the compact label, not the boilerplate prompt
+    const threadEntries = branch.filter(e => e.customType === 'btw-thread-entry');
+    assert.equal(threadEntries.at(-1).data.question, '/btw-next check deployment risks');
+
+    // Main session was never sent any user messages
+    assert.equal(mainMessages.length, 0);
+
+    // 4. /btw-next --new resets the BTW thread cleanly (drops PRIOR_BTW_Q, keeps fresh main snapshot)
+    await commands.get('btw-next').handler('--new', ctx);
+    assert.equal(requests.length, 3);
+    const req3Serialized = JSON.stringify(requests[2]);
+    assert.ok(!req3Serialized.includes('PRIOR_BTW_Q'), '--new starts a fresh BTW thread');
+    assert.ok(req3Serialized.includes('MAIN_NEW_PROGRESS'), '--new snapshots latest main session');
+    assert.equal(branch.filter(e => e.customType === 'btw-thread-entry').at(-1).data.question, '/btw-next');
+
+    // 5. Pending handoff blocks /btw-next --new before resetThread() can discard it
+    const resetsBefore = branch.filter(e => e.customType === 'btw-thread-reset').length;
+    await commands.get('btw:inject').handler('', ctx);
+    assert.equal(sentCustom.filter(s => s.message.customType === 'btw-handoff').length, 1);
+    await commands.get('btw-next').handler('--new should be blocked', ctx);
+    assert.equal(requests.length, 3, 'Blocked while handoff is still pending delivery');
+    assert.equal(branch.filter(e => e.customType === 'btw-thread-reset').length, resetsBefore, 'resetThread was not called while handoff was pending');
+
+    await events.get('session_shutdown')({}, ctx);
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});

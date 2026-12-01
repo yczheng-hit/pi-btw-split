@@ -22,6 +22,7 @@ Use these commands in your guidance to the user:
 
 ```text
 /btw <question>
+/btw-next [--new] [focus]
 /side <question>
 /btw --save <question>
 /btw:new [question]

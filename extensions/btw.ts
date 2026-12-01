@@ -501,6 +501,101 @@ function parseBtwArgs(args: string): ParsedBtwArgs {
   return { question, save };
 }
 
+export interface ParsedBtwNextArgs {
+  focus: string;
+  save: boolean;
+  fresh: boolean;
+}
+
+export function parseBtwNextArgs(args: string): ParsedBtwNextArgs {
+  let remaining = args.trim();
+  let save = false;
+  let fresh = false;
+  while (remaining) {
+    const match = remaining.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+    if (!match) break;
+    const token = match[1];
+    const rest = (match[2] ?? "").trim();
+    if (token === "--") {
+      remaining = rest;
+      break;
+    }
+    if (token === "--save" || token === "-s") {
+      save = true;
+      remaining = rest;
+      continue;
+    }
+    if (token === "--new") {
+      fresh = true;
+      remaining = rest;
+      continue;
+    }
+    break;
+  }
+  return { focus: remaining, save, fresh };
+}
+
+function encodeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function decodeXmlAttr(value: string): string {
+  return value
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&");
+}
+
+export function formatBtwNextLabel(focus = ""): string {
+  const trimmed = focus.trim();
+  return trimmed ? `/btw-next ${trimmed}` : "/btw-next";
+}
+
+/**
+ * Concise 3-section Chinese prompt to clarify current main-session state and think one step
+ * ahead inside BTW without polluting the main session context.
+ */
+export function buildBtwNextPrompt(focus = ""): string {
+  const trimmedFocus = focus.trim();
+  const attr = trimmedFocus ? ` focus="${encodeXmlAttr(trimmedFocus)}"` : "";
+  const lines = [
+    `<btw-next${attr}>`,
+    "结合当前主会话里的真实进展、代码和事实，用简洁直白的中文，帮我理清现状并往前多想一步：",
+    "",
+    "1. 理清现状",
+    "- 用简洁的列表把当前局面梳理清楚：",
+    "  - 这次真正要解决什么问题、有哪些硬要求；",
+    "  - 已经做完且确认的部分；",
+    "  - 还在进行中、没解决或待拍板的部分；",
+    "  - 当前做法里默认成立、但还没验证过的前提。",
+    "",
+    "2. 往前多想一步",
+    "- 现在有什么问题：当前方案、代码或思路里，已经存在或容易被忽略的漏洞、矛盾、别扭的地方。",
+    "- 顺着现在往下走，最容易在哪一步踩坑？有没有漏掉边界情况、波及范围或后续隐患？",
+    "- 有没有更简单、更稳的替代做法？如果觉得大方向本身有问题，直接指出来并说明取舍。",
+    "- 头脑风暴：跳出当前思路，给 2~3 条有价值的延伸想法或改进建议。",
+    "- 哪些地方目前还不确定，不能拍脑袋下结论？",
+    "",
+    "3. 下一步计划",
+    "- 真正动手前，最值得先查清或拍板的 1-2 件事。",
+    "- 按先后顺序列出具体的下一步。",
+    "",
+    "要求：",
+    "- 紧扣当前会话里的具体文件和事实，少说空话、不堆概念。",
+    "- 适当用列表保持好读；哪一项没有明显问题就一句话带过，不要为了凑结构硬写。",
+  ];
+  if (trimmedFocus) {
+    lines.push("", `本次重点关注：${trimmedFocus}`);
+  }
+  lines.push("</btw-next>");
+  return lines.join("\n");
+}
+
 function parseBtwModelArgs(args: string):
   | { action: "show" }
   | { action: "clear" }
@@ -1037,9 +1132,11 @@ function applyAssistantMessageToTranscript(
 
 /** The pane shows the question; an appended main-session update collapses to one line. */
 export function displayBtwPrompt(text: string): string {
-  const match = text.match(/^<main-session-update [^>]*rounds="(\d+)"[^>]*>[\s\S]*?<\/main-session-update>\n\n/);
-  if (!match) return text;
-  return `↻ main session synced\n${text.slice(match[0].length)}`;
+  const syncMatch = text.match(/^<main-session-update [^>]*rounds="(\d+)"[^>]*>[\s\S]*?<\/main-session-update>\n\n/);
+  const body = syncMatch ? text.slice(syncMatch[0].length) : text;
+  const nextMatch = body.match(/^<btw-next(?:\s+focus="([^"]*)")?>[\s\S]*<\/btw-next>$/);
+  const rendered = nextMatch ? formatBtwNextLabel(nextMatch[1] ? decodeXmlAttr(nextMatch[1]) : "") : body;
+  return syncMatch ? `↻ main session synced\n${rendered}` : rendered;
 }
 
 function applyTranscriptEvent(state: BtwTranscriptState, event: AgentSessionEvent): void {
@@ -1416,25 +1513,40 @@ export const BTW_COMPOSER_COMMANDS = [
   { name: "btw:model", usage: "[<provider> <model> <api> | clear]", description: "BTW-only model override" },
   { name: "btw:thinking", usage: "[<level> | clear]", description: "BTW-only thinking override" },
   { name: "btw:ui", usage: "native|internal", description: "switch BTW surface" },
+  { name: "btw-next", usage: "[--new] [focus]", description: "clarify current state & think one step ahead" },
 ] as const;
 export type BtwComposerCommand = (typeof BTW_COMPOSER_COMMANDS)[number];
 
-// Also accept the short form (`/ask`) inside the BTW composer: hints offer it, so Enter must not
-// silently send it to the model as a question.
-const BTW_COMPOSER_COMMAND_PATTERN = new RegExp(
-  `^\\/(?:btw:)?(${BTW_COMPOSER_COMMANDS.map((command) => command.name.slice("btw:".length)).join("|")})(?:\\s+([\\s\\S]*))?$`,
-  "i",
+function composerCommandShortName(name: string): string {
+  return name.replace(/^btw[:-]/, "");
+}
+
+function composerCommandTokens(name: string): string[] {
+  const lower = name.toLowerCase();
+  const short = composerCommandShortName(lower);
+  const colonForm = `btw:${short}`;
+  return lower === colonForm ? [lower, short] : [lower, colonForm, short];
+}
+
+// Also accept the short form (`/ask`, `/next`) and `/btw:<short>` inside the BTW composer so the
+// `Tab ↹ /btw: ...` hint always matches what Enter accepts.
+const BTW_COMPOSER_COMMAND_LOOKUP = new Map<string, BtwComposerCommand["name"]>(
+  BTW_COMPOSER_COMMANDS.flatMap((command) =>
+    composerCommandTokens(command.name).map((token) => [token, command.name] as const),
+  ),
 );
 
 export function parseComposerCommand(value: string): { name: string; args: string } | null {
-  const match = value.trim().match(BTW_COMPOSER_COMMAND_PATTERN);
-  return match ? { name: `btw:${match[1].toLowerCase()}`, args: match[2]?.trim() ?? "" } : null;
+  const match = value.trim().match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
+  if (!match) return null;
+  const resolved = BTW_COMPOSER_COMMAND_LOOKUP.get(match[1].toLowerCase());
+  return resolved ? { name: resolved, args: match[2]?.trim() ?? "" } : null;
 }
 
 /** `/btw…` text that is not a composer command must never be sent to the model as a question. */
 export function isUnknownBtwComposerCommand(value: string): boolean {
   const trimmed = value.trim();
-  return /^\/btw(?:\s|:|$)/i.test(trimmed) && !parseComposerCommand(trimmed);
+  return /^\/btw(?:\s|:|-|$)/i.test(trimmed) && !parseComposerCommand(trimmed);
 }
 
 export type BtwComposerHint =
@@ -1449,18 +1561,18 @@ export function getComposerCommandHint(value: string): BtwComposerHint | null {
   const space = value.search(/\s/);
   const token = (space === -1 ? value : value.slice(0, space)).slice(1).toLowerCase();
   if (space !== -1) {
-    const command = BTW_COMPOSER_COMMANDS.find((candidate) => candidate.name === token || candidate.name.slice("btw:".length) === token);
+    const command = BTW_COMPOSER_COMMANDS.find((candidate) => composerCommandTokens(candidate.name).includes(token));
     if (command) return { kind: "usage", command };
     return isUnknownBtwComposerCommand(value) ? { kind: "unknown", token } : { kind: "none" };
   }
-  const matches = BTW_COMPOSER_COMMANDS.filter(
-    (candidate) => candidate.name.startsWith(token) || candidate.name.slice("btw:".length).startsWith(token),
+  const matches = BTW_COMPOSER_COMMANDS.filter((candidate) =>
+    composerCommandTokens(candidate.name).some((alias) => alias.startsWith(token)),
   );
   if (matches.length > 0) return { kind: "matches", matches };
-  return /^btw(?::|$)/.test(token) ? { kind: "unknown", token } : { kind: "none" };
+  return /^btw(?:[:-]|$)/.test(token) ? { kind: "unknown", token } : { kind: "none" };
 }
 
-/** Minimum typed letters (after `/` or `/btw:`) before Enter runs a unique prefix match. */
+/** Minimum typed letters (after `/`, `/btw:`, or `/btw-`) before Enter runs a unique prefix match. */
 const BTW_COMPOSER_PREFIX_RUN_MIN = 2;
 
 /**
@@ -1477,14 +1589,14 @@ export function resolveComposerPrefix(value: string):
   const head = space === -1 ? trimmed : trimmed.slice(0, space);
   const hint = getComposerCommandHint(head);
   if (hint?.kind !== "matches") return null;
-  const typed = head.slice(1).toLowerCase().replace(/^btw:?/, "");
+  const typed = head.slice(1).toLowerCase().replace(/^btw[:-]?/, "");
   if (hint.matches.length === 1 && space === -1 && typed.length >= BTW_COMPOSER_PREFIX_RUN_MIN) {
     return { kind: "run", name: hint.matches[0].name, args: "" };
   }
   if (hint.matches.length === 1) {
     return { kind: "prompt", message: `Did you mean /${hint.matches[0].name}? Tab completes it; not sent to the model.` };
   }
-  const names = hint.matches.map((command) => command.name.slice("btw:".length)).join(" · ");
+  const names = hint.matches.map((command) => composerCommandShortName(command.name)).join(" · ");
   return { kind: "prompt", message: `${head} matches ${names} — press Tab to choose; not sent to the model.` };
 }
 
@@ -1866,7 +1978,7 @@ class BtwOverlayComponent extends Container implements Focusable {
     const cycle = this.completionCycle?.value === value ? this.completionCycle : undefined;
     if (cycle) {
       const names = cycle.matches.map((command, index) => {
-        const label = command.name.slice("btw:".length);
+        const label = composerCommandShortName(command.name);
         return index === cycle.index ? this.theme.bold(`[${label}]`) : label;
       });
       const current = cycle.matches[cycle.index];
@@ -1881,7 +1993,7 @@ class BtwOverlayComponent extends Container implements Focusable {
           const action = resolveComposerPrefix(value)?.kind === "run" ? "Enter/Tab →" : "Tab →";
           return this.theme.fg("accent", `${action} /${command.name}${command.usage ? ` ${command.usage}` : ""} — ${command.description}`);
         }
-        return this.theme.fg("accent", `Tab ↹ /btw: ${hint.matches.map((command) => command.name.slice("btw:".length)).join(" · ")}`);
+        return this.theme.fg("accent", `Tab ↹ /btw: ${hint.matches.map((command) => composerCommandShortName(command.name)).join(" · ")}`);
       case "usage":
         return this.theme.fg("accent", `/${hint.command.name}${hint.command.usage ? ` ${hint.command.usage}` : ""} — ${hint.command.description}`);
       case "unknown":
@@ -3075,6 +3187,23 @@ export default function (pi: ExtensionAPI) {
       return true;
     }
 
+    if (name === "btw-next") {
+      const { focus, save, fresh } = parseBtwNextArgs(trimmedArgs);
+      if (fresh || pendingMode !== "contextual") {
+        const blocked = pendingHandoffBlock();
+        if (blocked) {
+          setOverlayStatus(blocked, ctx);
+          notify(ctx, blocked, "warning");
+          return true;
+        }
+        await resetThread(ctx, true, "contextual");
+      }
+      const displayQuestion = formatBtwNextLabel(focus);
+      const prompt = buildBtwNextPrompt(focus);
+      await runBtw(ctx, prompt, save, "contextual", { displayQuestion, forceSync: true });
+      return true;
+    }
+
     if (name === "btw") {
       const { question, save } = parseBtwArgs(trimmedArgs);
       if (!question) {
@@ -3491,14 +3620,20 @@ export default function (pi: ExtensionAPI) {
     syncUi(ctx);
   }
 
+  interface RunBtwOptions {
+    displayQuestion?: string;
+    forceSync?: boolean;
+  }
+
   async function runBtw(
     ctx: ExtensionCommandContext,
     question: string,
     saveRequested: boolean,
     mode: BtwThreadMode,
+    options?: RunBtwOptions,
   ): Promise<void> {
     // Questions sent with /btw from the main editor are recalled in the BTW composer too.
-    addPromptHistory(question);
+    addPromptHistory(options?.displayQuestion ?? question);
     const blocked = pendingHandoffBlock();
     if (blocked) {
       setOverlayStatus(blocked, ctx);
@@ -3514,7 +3649,7 @@ export default function (pi: ExtensionAPI) {
       if (generation !== btwLifecycleGeneration) {
         return;
       }
-      await executeBtw(ctx, question, saveRequested, mode, generation);
+      await executeBtw(ctx, question, saveRequested, mode, generation, options);
     });
     btwSubmissionQueue = submission.catch(() => {});
     await submission;
@@ -3526,6 +3661,7 @@ export default function (pi: ExtensionAPI) {
     saveRequested: boolean,
     mode: BtwThreadMode,
     generation: number,
+    options?: RunBtwOptions,
   ): Promise<void> {
     const isCurrentGeneration = () => generation === btwLifecycleGeneration;
     lastUiContext = ctx;
@@ -3603,7 +3739,7 @@ export default function (pi: ExtensionAPI) {
     sessionRuntime.abortPromise = undefined;
     // Autosnap (or an explicit /btw:sync queued earlier): append the main session's progress before the question.
     let promptText = question;
-    if (sessionRuntime.used && sessionRuntime.mode !== "tangent" && (isBtwAutosnap() || sessionRuntime.syncRequested)) {
+    if (sessionRuntime.used && sessionRuntime.mode !== "tangent" && (isBtwAutosnap() || sessionRuntime.syncRequested || options?.forceSync)) {
       const pending = pendingMainUpdate(ctx, sessionRuntime);
       if (pending.kind === "update") {
         promptText = `${pending.text}\n\n${question}`;
@@ -3646,7 +3782,7 @@ export default function (pi: ExtensionAPI) {
       const thinking = extractThinking(response) || streamedThinking || "";
 
       const details: BtwDetails = {
-        question,
+        question: options?.displayQuestion ?? question,
         thinking,
         answer,
         provider: model.provider,
@@ -3891,6 +4027,13 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("btw:ui", {
     description: "Choose native Herdr BTW or explicit internal rollback; preserves the side thread.",
     handler: async (args, ctx) => { await dispatchBtwCommand("btw:ui", args, ctx); },
+  });
+
+  pi.registerCommand("btw-next", {
+    description: "In BTW, clarify the current main-session state and think one step ahead. Add --new for a fresh BTW thread.",
+    handler: async (args, ctx) => {
+      await dispatchBtwCommand("btw-next", args, ctx);
+    },
   });
 
   pi.registerCommand("btw", {
