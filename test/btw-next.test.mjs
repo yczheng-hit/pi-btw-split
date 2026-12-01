@@ -50,16 +50,42 @@ test('/btw-next argument parsing, prompt builder, display collapse, and composer
     fresh: true,
   });
 
-  const plainPrompt = buildBtwNextPrompt();
-  assert.ok(plainPrompt.includes('1. 理清现状'));
-  assert.ok(plainPrompt.includes('2. 往前多想一步'));
-  assert.ok(plainPrompt.includes('3. 下一步计划'));
-  assert.ok(!plainPrompt.includes('本次重点关注：'));
-  assert.equal(displayBtwPrompt(plainPrompt), '/btw-next');
+  const emptyAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'btw-next-no-override-'));
+  try {
+    const plainPrompt = buildBtwNextPrompt('', { agentDir: emptyAgentDir });
+    assert.ok(plainPrompt.includes('**一句话结论**'));
+    assert.ok(plainPrompt.includes('**现状速览**'));
+    assert.ok(plainPrompt.includes('**往前多想一步**'));
+    assert.ok(plainPrompt.includes('**下一步**'));
+    assert.ok(!plainPrompt.includes('焦点：'));
+    assert.equal(displayBtwPrompt(plainPrompt), '/btw-next');
 
-  const focusedPrompt = buildBtwNextPrompt('check "concurrency" & <retry>');
-  assert.ok(focusedPrompt.includes('本次重点关注：check "concurrency" & <retry>'));
-  assert.equal(displayBtwPrompt(focusedPrompt), '/btw-next check "concurrency" & <retry>');
+    const focusedPrompt = buildBtwNextPrompt('check "concurrency" & <retry>', { agentDir: emptyAgentDir });
+    assert.ok(focusedPrompt.includes('焦点：check "concurrency" & <retry>'));
+    assert.ok(focusedPrompt.includes('**相关现状**'));
+    assert.ok(focusedPrompt.includes('**关键点 / 坑在哪**'));
+    assert.ok(focusedPrompt.includes('**建议怎么做**'));
+    assert.ok(!focusedPrompt.includes('**现状速览**'));
+    assert.equal(displayBtwPrompt(focusedPrompt), '/btw-next check "concurrency" & <retry>');
+
+    // Local override at <agentDir>/btw-next.md supports {{focus}} and still collapses in displayBtwPrompt.
+    await fs.writeFile(path.join(emptyAgentDir, 'btw-next.md'), 'CUSTOM TEMPLATE\nTARGET={{focus}}');
+    const overrideWithPlaceholder = buildBtwNextPrompt('race condition', { agentDir: emptyAgentDir });
+    assert.ok(overrideWithPlaceholder.includes('CUSTOM TEMPLATE\nTARGET=race condition'));
+    assert.equal(displayBtwPrompt(overrideWithPlaceholder), '/btw-next race condition');
+
+    // Override without {{focus}} appends focus line only when focus is given.
+    await fs.writeFile(path.join(emptyAgentDir, 'btw-next.md'), 'PLAIN CUSTOM');
+    const overridePlain = buildBtwNextPrompt('', { agentDir: emptyAgentDir });
+    assert.ok(overridePlain.includes('PLAIN CUSTOM') && !overridePlain.includes('焦点：'));
+    const overrideAppended = buildBtwNextPrompt('auth flow', { agentDir: emptyAgentDir });
+    assert.ok(overrideAppended.includes('PLAIN CUSTOM\n\n焦点：auth flow'));
+    assert.equal(displayBtwPrompt(overrideAppended), '/btw-next auth flow');
+  } finally {
+    await fs.rm(emptyAgentDir, { recursive: true, force: true });
+  }
+
+  const focusedPrompt = buildBtwNextPrompt('check "concurrency" & <retry>', { agentDir: '/nonexistent-btw-next-dir' });
 
   const syncedPrompt = `<main-session-update rounds="2" main-status="idle">\nUSER: hi\n</main-session-update>\n\n${focusedPrompt}`;
   assert.equal(displayBtwPrompt(syncedPrompt), '↻ main session synced\n/btw-next check "concurrency" & <retry>');
@@ -178,7 +204,7 @@ test('/btw-next runs in BTW without polluting main session, auto-syncs open cont
     const req2Serialized = JSON.stringify(requests[1]);
     assert.ok(req2Serialized.includes('PRIOR_BTW_Q') && req2Serialized.includes('ANALYSIS_1'), 'Existing contextual BTW thread preserved');
     assert.ok(req2Serialized.includes('<main-session-update ') && req2Serialized.includes('MAIN_NEW_PROGRESS'), 'Latest main-session progress auto-synced');
-    assert.ok(req2Serialized.includes('1. 理清现状') && req2Serialized.includes('本次重点关注：check deployment risks'), 'Structured /btw-next prompt injected');
+    assert.ok(req2Serialized.includes('**相关现状**') && req2Serialized.includes('焦点：check deployment risks'), 'Focused /btw-next prompt injected');
 
     const lastUser2 = requests[1].filter(m => m.role === 'user').pop().content.map(c => c.text).join('');
     assert.equal(displayBtwPrompt(lastUser2), '↻ main session synced\n/btw-next check deployment risks');
@@ -198,12 +224,21 @@ test('/btw-next runs in BTW without polluting main session, auto-syncs open cont
     assert.ok(req3Serialized.includes('MAIN_NEW_PROGRESS'), '--new snapshots latest main session');
     assert.equal(branch.filter(e => e.customType === 'btw-thread-entry').at(-1).data.question, '/btw-next');
 
+    // 4b. Main session switches branch (/tree -> diverged): /btw-next rebuilds snapshot on the new branch
+    addMain('user', 'MAIN_DIVERGED_BRANCH_TASK', 'main-1');
+    addMain('assistant', 'MAIN_DIVERGED_BRANCH_REPLY');
+    await commands.get('btw-next').handler('review new branch', ctx);
+    assert.equal(requests.length, 4);
+    const req4Serialized = JSON.stringify(requests[3]);
+    assert.ok(req4Serialized.includes('MAIN_DIVERGED_BRANCH_TASK'), 'Rebuilt snapshot includes diverged branch');
+    assert.ok(!req4Serialized.includes('MAIN_NEW_PROGRESS'), 'Old abandoned branch dropped after divergence');
+
     // 5. Pending handoff blocks /btw-next --new before resetThread() can discard it
     const resetsBefore = branch.filter(e => e.customType === 'btw-thread-reset').length;
     await commands.get('btw:inject').handler('', ctx);
     assert.equal(sentCustom.filter(s => s.message.customType === 'btw-handoff').length, 1);
     await commands.get('btw-next').handler('--new should be blocked', ctx);
-    assert.equal(requests.length, 3, 'Blocked while handoff is still pending delivery');
+    assert.equal(requests.length, 4, 'Blocked while handoff is still pending delivery');
     assert.equal(branch.filter(e => e.customType === 'btw-thread-reset').length, resetsBefore, 'resetThread was not called while handoff was pending');
 
     await events.get('session_shutdown')({}, ctx);

@@ -556,44 +556,84 @@ export function formatBtwNextLabel(focus = ""): string {
   return trimmed ? `/btw-next ${trimmed}` : "/btw-next";
 }
 
+const BTW_NEXT_OVERRIDE_FILE = "btw-next.md";
+
+function defaultBtwNextBody(focus: string): string {
+  if (focus) {
+    return [
+      "结合主会话相关事实，用大白话直接聊下面这个点（不要盘点无关历史）：",
+      "",
+      `焦点：${focus}`,
+      "",
+      "**一句话结论**：直接给你的核心判断。",
+      "",
+      "**相关现状**（简短小表或 2–3 条短点，只列和焦点直接相关的事实）",
+      "- **关键词**：一句话说清。",
+      "",
+      "**关键点 / 坑在哪**（最多 3 条）",
+      "- **关键词**：一句话说清。",
+      "",
+      "**建议怎么做**（最多 3 步）",
+      "1. **动作**：具体做什么。",
+      "",
+      "格式要求：",
+      "- 面向快速扫读：短句为主，每条不超过两行，不要多层缩进，表格不超过 3 列。",
+      "- 紧扣事实、直说痛点，总篇幅控制在一屏内。",
+    ].join("\n");
+  }
+  return [
+    "基于主会话最新进展，用大白话帮我理清现状、往前多想一步：",
+    "",
+    "**一句话结论**：现在最该注意什么，或最值得先做哪一步。",
+    "",
+    "**现状速览**（用简短 3 列表格或 3–4 条短点，扫一眼就能看懂进度）",
+    "- 例如：`事项 | 状态 | 关键点`（单元格尽量短词，别写长段）",
+    "",
+    "**往前多想一步**（最多 3 条，只挑最要紧的说：隐藏的坑、漏掉的边界、或更简单的做法；没有就不硬凑）",
+    "- **关键词**：一句话说清。",
+    "",
+    "**下一步**（按顺序，最多 3 步）",
+    "1. **动作**：具体做什么。",
+    "",
+    "格式要求：",
+    "- 面向快速扫读：短句为主，每条不超过两行，不要多层缩进，表格不超过 3 列。",
+    "- 紧扣具体文件和事实，少说废话，总篇幅控制在一屏内。",
+  ].join("\n");
+}
+
+function readBtwNextOverride(agentDir?: string): string | null {
+  try {
+    const dir = agentDir ?? getAgentDir();
+    const overridePath = path.join(dir, BTW_NEXT_OVERRIDE_FILE);
+    const raw = readFileSync(overridePath, "utf8").trim();
+    return raw ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Concise 3-section Chinese prompt to clarify current main-session state and think one step
- * ahead inside BTW without polluting the main session context.
+ * Build the /btw-next prompt wrapped in `<btw-next>` so displayBtwPrompt() collapses it to a
+ * single line in the BTW pane. Supports a machine-local override at `~/.pi/agent/btw-next.md`
+ * (with optional `{{focus}}` placeholder) and splits built-in templates by focus presence.
  */
-export function buildBtwNextPrompt(focus = ""): string {
+export function buildBtwNextPrompt(focus = "", options: { agentDir?: string } = {}): string {
   const trimmedFocus = focus.trim();
   const attr = trimmedFocus ? ` focus="${encodeXmlAttr(trimmedFocus)}"` : "";
-  const lines = [
-    `<btw-next${attr}>`,
-    "结合当前主会话里的真实进展、代码和事实，用简洁直白的中文，帮我理清现状并往前多想一步：",
-    "",
-    "1. 理清现状",
-    "- 用简洁的列表把当前局面梳理清楚：",
-    "  - 这次真正要解决什么问题、有哪些硬要求；",
-    "  - 已经做完且确认的部分；",
-    "  - 还在进行中、没解决或待拍板的部分；",
-    "  - 当前做法里默认成立、但还没验证过的前提。",
-    "",
-    "2. 往前多想一步",
-    "- 现在有什么问题：当前方案、代码或思路里，已经存在或容易被忽略的漏洞、矛盾、别扭的地方。",
-    "- 顺着现在往下走，最容易在哪一步踩坑？有没有漏掉边界情况、波及范围或后续隐患？",
-    "- 有没有更简单、更稳的替代做法？如果觉得大方向本身有问题，直接指出来并说明取舍。",
-    "- 头脑风暴：跳出当前思路，给 2~3 条有价值的延伸想法或改进建议。",
-    "- 哪些地方目前还不确定，不能拍脑袋下结论？",
-    "",
-    "3. 下一步计划",
-    "- 真正动手前，最值得先查清或拍板的 1-2 件事。",
-    "- 按先后顺序列出具体的下一步。",
-    "",
-    "要求：",
-    "- 紧扣当前会话里的具体文件和事实，少说空话、不堆概念。",
-    "- 适当用列表保持好读；哪一项没有明显问题就一句话带过，不要为了凑结构硬写。",
-  ];
-  if (trimmedFocus) {
-    lines.push("", `本次重点关注：${trimmedFocus}`);
+  const override = readBtwNextOverride(options.agentDir);
+  let body: string;
+  if (override) {
+    if (override.includes("{{focus}}")) {
+      body = override.replaceAll("{{focus}}", trimmedFocus);
+    } else if (trimmedFocus) {
+      body = `${override}\n\n焦点：${trimmedFocus}`;
+    } else {
+      body = override;
+    }
+  } else {
+    body = defaultBtwNextBody(trimmedFocus);
   }
-  lines.push("</btw-next>");
-  return lines.join("\n");
+  return `<btw-next${attr}>\n${body}\n</btw-next>`;
 }
 
 function parseBtwModelArgs(args: string):
@@ -3623,6 +3663,7 @@ export default function (pi: ExtensionAPI) {
   interface RunBtwOptions {
     displayQuestion?: string;
     forceSync?: boolean;
+    retriedOnDivergence?: boolean;
   }
 
   async function runBtw(
@@ -3741,6 +3782,13 @@ export default function (pi: ExtensionAPI) {
     let promptText = question;
     if (sessionRuntime.used && sessionRuntime.mode !== "tangent" && (isBtwAutosnap() || sessionRuntime.syncRequested || options?.forceSync)) {
       const pending = pendingMainUpdate(ctx, sessionRuntime);
+      if (pending.kind === "diverged" && !options?.retriedOnDivergence) {
+        releasePromptTurn();
+        await disposeBtwSession();
+        if (!isCurrentGeneration()) return;
+        await executeBtw(ctx, question, saveRequested, mode, generation, { ...options, retriedOnDivergence: true });
+        return;
+      }
       if (pending.kind === "update") {
         promptText = `${pending.text}\n\n${question}`;
         markSynced(sessionRuntime, pending.leafId, pending.mainRunning);
