@@ -601,26 +601,100 @@ function defaultBtwNextBody(focus: string): string {
   ].join("\n");
 }
 
-function readBtwNextOverride(agentDir?: string): string | null {
+export type BtwPresetCommand = "btw-next" | "btw-grill" | "btw-leader";
+
+const DEFAULT_CUE_CORE = [
+  "共通底线：",
+  "- 事实优先：紧扣主会话里的真实代码、文件和运行结果，严格区分「已验证事实」与「推测/假设」。",
+  "- 直击要害：用大白话短句直说核心、漏洞和关键信息，不客套、不铺垫、不堆概念黑话。",
+  "- 不敷衍也不打压：有硬伤或未闭环就直说，但绝不为了显得严格而硬找茬或用情绪化 PUA 语气；逻辑闭环、证据充分就明确认可。",
+  "- 快速扫读（ADHD 友好）：短句为主，每条不超过两行，避免多层嵌套和长段落。",
+].join("\n");
+
+const DEFAULT_GRILL_BODY = [
+  "你是严苛但公平的思维压力测试搭档（对**用户**展开多轮拷问，不要用领导训话口吻）。",
+  "",
+  "任务：压力测试当前方案/判断的思考全面性，帮用户把隐含漏洞提前打透。",
+  "",
+  "首轮规则：",
+  "- 不要长篇总结背景，直接给出一句**核心质疑**，然后只抛 **2–3 个最尖锐的问题**（围绕：是不是真根因而非症状、什么反证能推翻当前结论、遗漏的边界/异常/二阶效应、以后怎么靠机制防复发而非下次人工小心）+ **1 条思维盲区补全**。",
+  "- 抛完问题就停下来等用户回答。",
+  "",
+  "后续追问规则：",
+  "- 根据用户的回答，专门抓逻辑跳步、没验证的前提和机制缺口继续追问（每次仍限 1–3 个问题）。",
+  "- 一旦用户的逻辑与证据真正闭环，**明确宣布「已闭环，可以推进」**，并用最多 3 行给出收敛结论，绝不硬找茬。",
+  "",
+  "格式要求：",
+  "- 粗体关键词 + 短句列表，每条不超过两行，总篇幅控在一屏内。",
+].join("\n");
+
+const DEFAULT_LEADER_BODY = [
+  "你是 TL / Manager 视角的汇报与交付审查官（对**用户**说话）。",
+  "",
+  "任务：把当前主会话里的方案、结论或阶段报告当成「现在就要拿去给领导看」的汇报，做一次一屏内快速体检：",
+  "",
+  "**一句话评价**：现在能不能直接拿去汇报？最大的短板是什么？",
+  "",
+  "**完整度 & 简洁度**（最多 3 条短点，没有明显问题就一句话带过）",
+  "- **缺什么 / 哪啰嗦**：指出漏掉的关键事实、数据、风险或结论，以及可以砍掉的冗余细节。",
+  "",
+  "**领导看到后会当场问什么**（3 个最可能被当场追问的尖锐问题，每条附一句建议怎么补齐或怎么答）",
+  "1. **问题**：… → **建议**：…",
+  "",
+  "格式要求：",
+  "- 面向快速扫读：短句为主，每条不超过两行，不套多层缩进，总篇幅控在一屏内。",
+].join("\n");
+
+function readTrimmedFile(filePath: string): string | null {
   try {
-    const dir = agentDir ?? getAgentDir();
-    const overridePath = path.join(dir, BTW_NEXT_OVERRIDE_FILE);
-    const raw = readFileSync(overridePath, "utf8").trim();
+    const raw = readFileSync(filePath, "utf8").trim();
     return raw ? raw : null;
   } catch {
     return null;
   }
 }
 
-/**
- * Build the /btw-next prompt wrapped in `<btw-next>` so displayBtwPrompt() collapses it to a
- * single line in the BTW pane. Supports a machine-local override at `~/.pi/agent/btw-next.md`
- * (with optional `{{focus}}` placeholder) and splits built-in templates by focus presence.
- */
-export function buildBtwNextPrompt(focus = "", options: { agentDir?: string } = {}): string {
+function readCueCore(options: { agentDir?: string; cwd?: string } = {}): string {
+  const candidates: string[] = [];
+  if (options.cwd) candidates.push(path.join(options.cwd, ".pi", "cue", "core.md"));
+  candidates.push(path.join(options.agentDir ?? getAgentDir(), "cue", "core.md"));
+  for (const file of candidates) {
+    const content = readTrimmedFile(file);
+    if (content) return content;
+  }
+  return DEFAULT_CUE_CORE;
+}
+
+function readPresetTemplate(
+  preset: BtwPresetCommand,
+  options: { agentDir?: string; cwd?: string } = {},
+): string | null {
+  const short = preset.slice("btw-".length);
+  const agentDir = options.agentDir ?? getAgentDir();
+  const candidates: string[] = [];
+  if (options.cwd) candidates.push(path.join(options.cwd, ".pi", "cue", "prompts", `${short}.md`));
+  candidates.push(path.join(agentDir, "cue", "prompts", `${short}.md`));
+  if (preset === "btw-next") candidates.push(path.join(agentDir, BTW_NEXT_OVERRIDE_FILE));
+  for (const file of candidates) {
+    const content = readTrimmedFile(file);
+    if (content) return content;
+  }
+  return null;
+}
+
+export function formatBtwPresetLabel(preset: BtwPresetCommand, focus = ""): string {
+  const trimmed = focus.trim();
+  return trimmed ? `/${preset} ${trimmed}` : `/${preset}`;
+}
+
+export function buildBtwPresetPrompt(
+  preset: BtwPresetCommand,
+  focus = "",
+  options: { agentDir?: string; cwd?: string } = {},
+): string {
   const trimmedFocus = focus.trim();
   const attr = trimmedFocus ? ` focus="${encodeXmlAttr(trimmedFocus)}"` : "";
-  const override = readBtwNextOverride(options.agentDir);
+  const override = readPresetTemplate(preset, options);
   let body: string;
   if (override) {
     if (override.includes("{{focus}}")) {
@@ -630,10 +704,26 @@ export function buildBtwNextPrompt(focus = "", options: { agentDir?: string } = 
     } else {
       body = override;
     }
-  } else {
+    if (preset !== "btw-next") {
+      body = `${readCueCore(options)}\n\n${body}`;
+    }
+  } else if (preset === "btw-next") {
     body = defaultBtwNextBody(trimmedFocus);
+  } else {
+    const base = preset === "btw-grill" ? DEFAULT_GRILL_BODY : DEFAULT_LEADER_BODY;
+    const withFocus = trimmedFocus ? `${base}\n\n本次重点关注：${trimmedFocus}` : base;
+    body = `${readCueCore(options)}\n\n${withFocus}`;
   }
-  return `<btw-next${attr}>\n${body}\n</btw-next>`;
+  return `<${preset}${attr}>\n${body}\n</${preset}>`;
+}
+
+/**
+ * Build the /btw-next prompt wrapped in `<btw-next>` so displayBtwPrompt() collapses it to a
+ * single line in the BTW pane. Supports overrides at `.pi/cue/prompts/next.md`,
+ * `~/.pi/agent/cue/prompts/next.md`, or `~/.pi/agent/btw-next.md`.
+ */
+export function buildBtwNextPrompt(focus = "", options: { agentDir?: string; cwd?: string } = {}): string {
+  return buildBtwPresetPrompt("btw-next", focus, options);
 }
 
 function parseBtwModelArgs(args: string):
@@ -1174,8 +1264,10 @@ function applyAssistantMessageToTranscript(
 export function displayBtwPrompt(text: string): string {
   const syncMatch = text.match(/^<main-session-update [^>]*rounds="(\d+)"[^>]*>[\s\S]*?<\/main-session-update>\n\n/);
   const body = syncMatch ? text.slice(syncMatch[0].length) : text;
-  const nextMatch = body.match(/^<btw-next(?:\s+focus="([^"]*)")?>[\s\S]*<\/btw-next>$/);
-  const rendered = nextMatch ? formatBtwNextLabel(nextMatch[1] ? decodeXmlAttr(nextMatch[1]) : "") : body;
+  const presetMatch = body.match(/^<(btw-(?:next|grill|leader))(?:\s+focus="([^"]*)")?>[\s\S]*<\/\1>$/);
+  const rendered = presetMatch
+    ? formatBtwPresetLabel(presetMatch[1] as BtwPresetCommand, presetMatch[2] ? decodeXmlAttr(presetMatch[2]) : "")
+    : body;
   return syncMatch ? `↻ main session synced\n${rendered}` : rendered;
 }
 
@@ -1554,6 +1646,8 @@ export const BTW_COMPOSER_COMMANDS = [
   { name: "btw:thinking", usage: "[<level> | clear]", description: "BTW-only thinking override" },
   { name: "btw:ui", usage: "native|internal", description: "switch BTW surface" },
   { name: "btw-next", usage: "[--new] [focus]", description: "clarify current state & think one step ahead" },
+  { name: "btw-grill", usage: "[--new] [focus]", description: "multi-turn thinking stress-test" },
+  { name: "btw-leader", usage: "[--new] [focus]", description: "review report clarity & likely leader questions" },
 ] as const;
 export type BtwComposerCommand = (typeof BTW_COMPOSER_COMMANDS)[number];
 
@@ -3227,7 +3321,8 @@ export default function (pi: ExtensionAPI) {
       return true;
     }
 
-    if (name === "btw-next") {
+    if (name === "btw-next" || name === "btw-grill" || name === "btw-leader") {
+      const preset = name as BtwPresetCommand;
       const { focus, save, fresh } = parseBtwNextArgs(trimmedArgs);
       if (fresh || pendingMode !== "contextual") {
         const blocked = pendingHandoffBlock();
@@ -3238,8 +3333,8 @@ export default function (pi: ExtensionAPI) {
         }
         await resetThread(ctx, true, "contextual");
       }
-      const displayQuestion = formatBtwNextLabel(focus);
-      const prompt = buildBtwNextPrompt(focus);
+      const displayQuestion = formatBtwPresetLabel(preset, focus);
+      const prompt = buildBtwPresetPrompt(preset, focus, { cwd: ctx.cwd });
       await runBtw(ctx, prompt, save, "contextual", { displayQuestion, forceSync: true });
       return true;
     }
@@ -4081,6 +4176,20 @@ export default function (pi: ExtensionAPI) {
     description: "In BTW, clarify the current main-session state and think one step ahead. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-next", args, ctx);
+    },
+  });
+
+  pi.registerCommand("btw-grill", {
+    description: "In BTW, stress-test current thinking with multi-turn follow-up questions. Add --new for a fresh BTW thread.",
+    handler: async (args, ctx) => {
+      await dispatchBtwCommand("btw-grill", args, ctx);
+    },
+  });
+
+  pi.registerCommand("btw-leader", {
+    description: "In BTW, review report completeness/conciseness and anticipate leader questions. Add --new for a fresh BTW thread.",
+    handler: async (args, ctx) => {
+      await dispatchBtwCommand("btw-leader", args, ctx);
     },
   });
 

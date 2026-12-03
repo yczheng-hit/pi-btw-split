@@ -98,7 +98,7 @@ test('/btw-next argument parsing, prompt builder, display collapse, and composer
   assert.equal(isUnknownBtwComposerCommand('/btw-next'), false);
   assert.equal(isUnknownBtwComposerCommand('/btw:next'), false);
   assert.equal(isUnknownBtwComposerCommand('/btw-foo'), true);
-  assert.deepEqual(getComposerCommandHint('/btw-').matches.map(c => c.name), ['btw-next']);
+  assert.deepEqual(getComposerCommandHint('/btw-').matches.map(c => c.name), ['btw-next', 'btw-grill', 'btw-leader']);
   assert.deepEqual(getComposerCommandHint('/btw:nex').matches.map(c => c.name), ['btw-next']);
   assert.equal(getComposerCommandHint('/btw:next focus').command.name, 'btw-next');
   assert.deepEqual(resolveComposerPrefix('/nex'), { kind: 'run', name: 'btw-next', args: '' });
@@ -106,6 +106,23 @@ test('/btw-next argument parsing, prompt builder, display collapse, and composer
   assert.equal(resolveComposerPrefix('/btw:ne').kind, 'prompt', 'ambiguous between btw:new and btw:next');
   assert.deepEqual(resolveComposerPrefix('/btw:nex'), { kind: 'run', name: 'btw-next', args: '' });
   assert.equal(resolveComposerPrefix('/btw-n').kind, 'prompt');
+
+  // /btw-grill and /btw-leader presets + composer aliases + display collapse
+  const { buildBtwPresetPrompt } = await loadBtwModule();
+  const grillPrompt = buildBtwPresetPrompt('btw-grill', 'check cache races', { agentDir: '/nonexistent-dir' });
+  assert.ok(grillPrompt.includes('共通底线：') && grillPrompt.includes('思维压力测试搭档') && grillPrompt.includes('check cache races'));
+  assert.equal(displayBtwPrompt(grillPrompt), '/btw-grill check cache races');
+
+  const leaderPrompt = buildBtwPresetPrompt('btw-leader', '', { agentDir: '/nonexistent-dir' });
+  assert.ok(leaderPrompt.includes('共通底线：') && leaderPrompt.includes('领导看到后会当场问什么'));
+  assert.equal(displayBtwPrompt(leaderPrompt), '/btw-leader');
+
+  assert.deepEqual(parseComposerCommand('/btw-grill focus'), { name: 'btw-grill', args: 'focus' });
+  assert.deepEqual(parseComposerCommand('/grill focus'), { name: 'btw-grill', args: 'focus' });
+  assert.deepEqual(parseComposerCommand('/btw:grill focus'), { name: 'btw-grill', args: 'focus' });
+  assert.deepEqual(parseComposerCommand('/btw-leader q3'), { name: 'btw-leader', args: 'q3' });
+  assert.deepEqual(parseComposerCommand('/leader q3'), { name: 'btw-leader', args: 'q3' });
+  assert.deepEqual(parseComposerCommand('/btw:leader q3'), { name: 'btw-leader', args: 'q3' });
 });
 
 test('/btw-next runs in BTW without polluting main session, auto-syncs open contextual thread, and honors --new', async () => {
