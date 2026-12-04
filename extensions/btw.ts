@@ -576,9 +576,7 @@ function defaultBtwNextBody(focus: string): string {
       "**建议怎么做**（最多 3 步）",
       "1. **动作**：具体做什么。",
       "",
-      "格式要求：",
-      "- 面向快速扫读：短句为主，每条不超过两行，不要多层缩进，表格不超过 3 列。",
-      "- 紧扣事实、直说痛点，总篇幅控制在一屏内。",
+      "篇幅：总篇幅控制在一屏内，表格不超过 3 列。",
     ].join("\n");
   }
   return [
@@ -595,9 +593,7 @@ function defaultBtwNextBody(focus: string): string {
     "**下一步**（按顺序，最多 3 步）",
     "1. **动作**：具体做什么。",
     "",
-    "格式要求：",
-    "- 面向快速扫读：短句为主，每条不超过两行，不要多层缩进，表格不超过 3 列。",
-    "- 紧扣具体文件和事实，少说废话，总篇幅控制在一屏内。",
+    "篇幅：总篇幅控制在一屏内，表格不超过 3 列。",
   ].join("\n");
 }
 
@@ -624,8 +620,7 @@ const DEFAULT_GRILL_BODY = [
   "- 根据用户的回答，专门抓逻辑跳步、没验证的前提和机制缺口继续追问（每次仍限 1–3 个问题）。",
   "- 一旦用户的逻辑与证据真正闭环，**明确宣布「已闭环，可以推进」**，并用最多 3 行给出收敛结论，绝不硬找茬。",
   "",
-  "格式要求：",
-  "- 粗体关键词 + 短句列表，每条不超过两行，总篇幅控在一屏内。",
+  "篇幅：粗体关键词标注，总篇幅控在一屏内。",
 ].join("\n");
 
 const DEFAULT_LEADER_BODY = [
@@ -641,8 +636,7 @@ const DEFAULT_LEADER_BODY = [
   "**领导看到后会当场问什么**（3 个最可能被当场追问的尖锐问题，每条附一句建议怎么补齐或怎么答）",
   "1. **问题**：… → **建议**：…",
   "",
-  "格式要求：",
-  "- 面向快速扫读：短句为主，每条不超过两行，不套多层缩进，总篇幅控在一屏内。",
+  "篇幅：总篇幅控在一屏内。",
 ].join("\n");
 
 function readTrimmedFile(filePath: string): string | null {
@@ -704,17 +698,13 @@ export function buildBtwPresetPrompt(
     } else {
       body = override;
     }
-    if (preset !== "btw-next") {
-      body = `${readCueCore(options)}\n\n${body}`;
-    }
   } else if (preset === "btw-next") {
     body = defaultBtwNextBody(trimmedFocus);
   } else {
     const base = preset === "btw-grill" ? DEFAULT_GRILL_BODY : DEFAULT_LEADER_BODY;
-    const withFocus = trimmedFocus ? `${base}\n\n本次重点关注：${trimmedFocus}` : base;
-    body = `${readCueCore(options)}\n\n${withFocus}`;
+    body = trimmedFocus ? `${base}\n\n焦点：${trimmedFocus}` : base;
   }
-  return `<${preset}${attr}>\n${body}\n</${preset}>`;
+  return `<${preset}${attr}>\n${readCueCore(options)}\n\n${body}\n</${preset}>`;
 }
 
 /**
@@ -1645,9 +1635,9 @@ export const BTW_COMPOSER_COMMANDS = [
   { name: "btw:model", usage: "[<provider> <model> <api> | clear]", description: "BTW-only model override" },
   { name: "btw:thinking", usage: "[<level> | clear]", description: "BTW-only thinking override" },
   { name: "btw:ui", usage: "native|internal", description: "switch BTW surface" },
-  { name: "btw-next", usage: "[--new] [focus]", description: "clarify current state & think one step ahead" },
-  { name: "btw-grill", usage: "[--new] [focus]", description: "multi-turn thinking stress-test" },
-  { name: "btw-leader", usage: "[--new] [focus]", description: "review report clarity & likely leader questions" },
+  { name: "btw-next", usage: "[--new] [focus]", description: "read-only: clarify current state & think one step ahead" },
+  { name: "btw-grill", usage: "[--new] [focus]", description: "read-only: multi-turn thinking stress-test" },
+  { name: "btw-leader", usage: "[--new] [focus]", description: "read-only: review report clarity & likely leader questions" },
 ] as const;
 export type BtwComposerCommand = (typeof BTW_COMPOSER_COMMANDS)[number];
 
@@ -3324,18 +3314,19 @@ export default function (pi: ExtensionAPI) {
     if (name === "btw-next" || name === "btw-grill" || name === "btw-leader") {
       const preset = name as BtwPresetCommand;
       const { focus, save, fresh } = parseBtwNextArgs(trimmedArgs);
-      if (fresh || pendingMode !== "contextual") {
+      // Preset Q&A commands run in enforced read-only mode (read/grep/find/ls + main_session_update).
+      if (fresh || pendingMode !== "readonly") {
         const blocked = pendingHandoffBlock();
         if (blocked) {
           setOverlayStatus(blocked, ctx);
           notify(ctx, blocked, "warning");
           return true;
         }
-        await resetThread(ctx, true, "contextual");
+        await resetThread(ctx, true, "readonly");
       }
       const displayQuestion = formatBtwPresetLabel(preset, focus);
       const prompt = buildBtwPresetPrompt(preset, focus, { cwd: ctx.cwd });
-      await runBtw(ctx, prompt, save, "contextual", { displayQuestion, forceSync: true });
+      await runBtw(ctx, prompt, save, "readonly", { displayQuestion, forceSync: true });
       return true;
     }
 
@@ -4173,21 +4164,21 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("btw-next", {
-    description: "In BTW, clarify the current main-session state and think one step ahead. Add --new for a fresh BTW thread.",
+    description: "In read-only BTW, clarify the current main-session state and think one step ahead. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-next", args, ctx);
     },
   });
 
   pi.registerCommand("btw-grill", {
-    description: "In BTW, stress-test current thinking with multi-turn follow-up questions. Add --new for a fresh BTW thread.",
+    description: "In read-only BTW, stress-test current thinking with multi-turn follow-up questions. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-grill", args, ctx);
     },
   });
 
   pi.registerCommand("btw-leader", {
-    description: "In BTW, review report completeness/conciseness and anticipate leader questions. Add --new for a fresh BTW thread.",
+    description: "In read-only BTW, review report completeness/conciseness and anticipate leader questions. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-leader", args, ctx);
     },
