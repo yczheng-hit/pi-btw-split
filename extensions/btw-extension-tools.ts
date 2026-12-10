@@ -110,3 +110,73 @@ export async function loadBtwExtensionResources(options: {
   await loader.reload();
   return loader;
 }
+
+
+/**
+ * Locate the extension file that registers `providerId` as a native provider by probing
+ * candidate extension paths (ordered by likelihood) with a fresh DefaultResourceLoader.
+ * Returning the matched loader avoids double-loading on the first BTW creation.
+ */
+export async function probeIsolatedNativeProviderExtension(options: {
+  cwd: string;
+  agentDir: string;
+  providerId: string;
+  candidatePaths: readonly string[];
+}): Promise<{ extensionPath: string; loader: ResourceLoader } | undefined> {
+  const seen = new Set<string>();
+  for (const rawPath of options.candidatePaths) {
+    if (!rawPath) continue;
+    const key = await canonicalPath(rawPath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      const loader = new DefaultResourceLoader({
+        cwd: options.cwd,
+        agentDir: options.agentDir,
+        settingsManager: SettingsManager.inMemory(),
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        additionalExtensionPaths: [rawPath],
+      });
+      await loader.reload();
+      const pending = (loader.getExtensions().runtime as {
+        pendingNativeProviderRegistrations?: ReadonlyArray<{ provider?: { id?: string } }>;
+      }).pendingNativeProviderRegistrations;
+      if (pending?.some((reg) => reg.provider?.id === options.providerId)) {
+        return { extensionPath: rawPath, loader };
+      }
+    } catch {
+      // Skip non-matching or non-standalone candidates cleanly.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Load a known native-provider extension together with any optional BTW user extension
+ * paths in a single ResourceLoader so they share one ExtensionRuntime.
+ */
+export async function loadChildExtensionsWithNativeProvider(options: {
+  cwd: string;
+  agentDir: string;
+  nativeProviderPath: string;
+  extraExtensionPaths?: readonly string[];
+}): Promise<ResourceLoader> {
+  const paths = [options.nativeProviderPath, ...(options.extraExtensionPaths ?? [])];
+  const loader = new DefaultResourceLoader({
+    cwd: options.cwd,
+    agentDir: options.agentDir,
+    settingsManager: SettingsManager.inMemory(),
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    additionalExtensionPaths: paths,
+  });
+  await loader.reload();
+  return loader;
+}

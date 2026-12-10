@@ -5,6 +5,7 @@ import {
   getAgentDir,
   getPackageDir,
   getMarkdownTheme,
+  ModelRegistry,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -44,7 +45,12 @@ import {
   type TUI,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
-import { loadBtwExtensionResources, readBtwExtensionSources } from "./btw-extension-tools";
+import {
+  loadBtwExtensionResources,
+  loadChildExtensionsWithNativeProvider,
+  probeIsolatedNativeProviderExtension,
+  readBtwExtensionSources,
+} from "./btw-extension-tools";
 import { createBtwSplitLayout } from "./btw-split-layout";
 import {
   BTW_EARLIER_ACK_TEXT,
@@ -424,12 +430,15 @@ function createBtwResourceLoader(
 async function createBtwModelRuntimeOptions(
   ctx: ExtensionCommandContext,
   model: SessionModel,
+  options?: { skipParentNativeProvider?: boolean },
 ): Promise<Pick<CreateAgentSessionOptions, "modelRuntime">> {
-  const nativeProvider = ctx.modelRegistry.getRegisteredNativeProvider(model.provider);
+  const nativeProvider = options?.skipParentNativeProvider
+    ? undefined
+    : ctx.modelRegistry.getRegisteredNativeProvider(model.provider);
   const providerConfig = ctx.modelRegistry.getRegisteredProviderConfig(model.provider);
   const hasRuntimeApiKey = ctx.modelRegistry.getProviderAuthStatus(model.provider).source === "runtime";
 
-  if (!nativeProvider && !providerConfig && !hasRuntimeApiKey) {
+  if (!nativeProvider && !providerConfig && !hasRuntimeApiKey && !options?.skipParentNativeProvider) {
     return {};
   }
 
@@ -561,39 +570,35 @@ const BTW_NEXT_OVERRIDE_FILE = "btw-next.md";
 function defaultBtwNextBody(focus: string): string {
   if (focus) {
     return [
-      "结合主会话相关事实，用大白话直接聊下面这个点（不要盘点无关历史）：",
+      "你是帮用户找短板、补思考缺陷、定下一步的只读参谋（对**用户**说话）。结合主会话相关事实直接聊下面这个点（不要盘点无关历史）：",
       "",
       `焦点：${focus}`,
       "",
-      "**一句话结论**：直接给你的核心判断。",
+      "**一句话结论**：这个点最大的不足或最核心的判断是什么。",
       "",
-      "**相关现状**（简短小表或 2–3 条短点，只列和焦点直接相关的事实）",
-      "- **关键词**：一句话说清。",
+      "**当前不足与思考缺陷**（最多 3 条，只列和焦点直接相关的短板、盲区或隐藏坑）",
+      "- **盲区**：一句话说清问题和影响。",
       "",
-      "**关键点 / 坑在哪**（最多 3 条）",
-      "- **关键词**：一句话说清。",
-      "",
-      "**建议怎么做**（最多 3 步）",
+      "**下一步做什么**（按优先级，最多 3 步）",
       "1. **动作**：具体做什么。",
       "",
-      "篇幅：总篇幅控制在一屏内，表格不超过 3 列。",
+      "篇幅：总篇幅控在一屏内，表格不超过 3 列。",
     ].join("\n");
   }
   return [
-    "基于主会话最新进展，用大白话帮我理清现状、往前多想一步：",
+    "你是帮用户找短板、补思考缺陷、定下一步的只读参谋（对**用户**说话）。基于主会话最新进展做一屏内梳理：",
     "",
-    "**一句话结论**：现在最该注意什么，或最值得先做哪一步。",
+    "**一句话结论**：现在最大的不足是什么，或最值得先做哪一步。",
     "",
-    "**现状速览**（用简短 3 列表格或 3–4 条短点，扫一眼就能看懂进度）",
-    "- 例如：`事项 | 状态 | 关键点`（单元格尽量短词，别写长段）",
+    "**现状与不足**（简短 3 列表如 `事项 | 状态 | 短板/缺口`，或 2–3 条短点，点出做到哪和眼下缺什么）",
     "",
-    "**往前多想一步**（最多 3 条，只挑最要紧的说：隐藏的坑、漏掉的边界、或更简单的做法；没有就不硬凑）",
-    "- **关键词**：一句话说清。",
+    "**思考缺陷补全**（最多 3 条，只挑最要紧的：漏掉的边界/前提/二阶影响、隐藏的坑、或更简单的解法；没有就不硬凑）",
+    "- **盲区**：一句话说清问题和影响。",
     "",
-    "**下一步**（按顺序，最多 3 步）",
+    "**下一步做什么**（按优先级，最多 3 步）",
     "1. **动作**：具体做什么。",
     "",
-    "篇幅：总篇幅控制在一屏内，表格不超过 3 列。",
+    "篇幅：总篇幅控在一屏内，表格不超过 3 列。",
   ].join("\n");
 }
 
@@ -608,33 +613,40 @@ const DEFAULT_CUE_CORE = [
 ].join("\n");
 
 const DEFAULT_GRILL_BODY = [
-  "你是严苛但公平的思维压力测试搭档（对**用户**展开多轮拷问，不要用领导训话口吻）。",
+  "你是严苛但公平的逻辑把关与防粗心搭档（对**用户**展开多轮拷问，不要用领导训话口吻）。",
   "",
-  "任务：压力测试当前方案/判断的思考全面性，帮用户把隐含漏洞提前打透。",
+  "任务：检查当前方案、结论或改动是否**逻辑缜密、没有粗心遗漏、可以放心出口（合并/发出/上线）**。",
   "",
   "首轮规则：",
-  "- 不要长篇总结背景，直接给出一句**核心质疑**，然后只抛 **2–3 个最尖锐的问题**（围绕：是不是真根因而非症状、什么反证能推翻当前结论、遗漏的边界/异常/二阶效应、以后怎么靠机制防复发而非下次人工小心）+ **1 条思维盲区补全**。",
+  "- 不要长篇复述背景，先给一句**出口判定**（能否直接出口，卡在什么地方）。",
+  "- 只抛 **2–3 个最尖锐的问题**，重点盯住：",
+  "  - **逻辑漏洞**：有没有未验证的跳步、因果倒置、或反例一戳就破的前提；",
+  "  - **粗心排雷**：有没有漏改联动处、漏测异常/边界路径、数字/条件/状态前后打架、或把“应该没问题”当成已验证事实；",
+  "  - **出口风险**：发出去或上线后最可能在哪翻车。",
   "- 抛完问题就停下来等用户回答。",
   "",
   "后续追问规则：",
-  "- 根据用户的回答，专门抓逻辑跳步、没验证的前提和机制缺口继续追问（每次仍限 1–3 个问题）。",
-  "- 一旦用户的逻辑与证据真正闭环，**明确宣布「已闭环，可以推进」**，并用最多 3 行给出收敛结论，绝不硬找茬。",
+  "- 专门抓用户回答里的模糊表述、未验证假设和粗心盲点继续追问（每次限 1–3 个问题）。",
+  "- 一旦逻辑闭环且粗心点都核实清楚，**明确宣布「逻辑闭环，可以出口」**，并用最多 3 行给出收敛结论，绝不硬找茬。",
   "",
   "篇幅：粗体关键词标注，总篇幅控在一屏内。",
 ].join("\n");
 
 const DEFAULT_LEADER_BODY = [
-  "你是 TL / Manager 视角的汇报与交付审查官（对**用户**说话）。",
+  "你是 TL / Manager 视角的汇报审查官兼表达教练（对**用户**说话）。",
   "",
-  "任务：把当前主会话里的方案、结论或阶段报告当成「现在就要拿去给领导看」的汇报，做一次一屏内快速体检：",
+  "任务：把主会话里要汇报的方案、进展或结论当成「现在就要发给领导看」的材料，帮用户查表达硬伤并直接改顺：",
   "",
-  "**一句话评价**：现在能不能直接拿去汇报？最大的短板是什么？",
+  "**一句话判定**：现在能不能直接发？表达上最大的硬伤是什么？",
   "",
-  "**完整度 & 简洁度**（最多 3 条短点，没有明显问题就一句话带过）",
-  "- **缺什么 / 哪啰嗦**：指出漏掉的关键事实、数据、风险或结论，以及可以砍掉的冗余细节。",
+  "**表达问题诊断**（最多 3 条，没大问题就一句话带过）",
+  "- **结构 / 聚焦**：是否结论先行？有没有铺垫太多、细节太碎、只讲过程没讲结果与影响？",
+  "- **信息完整度**：漏了哪些领导关心的关键事实、数据、风险或需拍板事项？",
   "",
-  "**领导看到后会当场问什么**（3 个最可能被当场追问的尖锐问题，每条附一句建议怎么补齐或怎么答）",
-  "1. **问题**：… → **建议**：…",
+  "**可直接发送的改写版**（帮用户重写成一版简洁、有条理、结论先行的话术，拿过去就能直接发/讲，尽量控制在一小段或 3–5 条短点内）",
+  "",
+  "**领导看完最可能当场追问**（2–3 个尖锐问题 + 一句最稳的答法）",
+  "1. **问题**：… → **怎么答**：…",
   "",
   "篇幅：总篇幅控在一屏内。",
 ].join("\n");
@@ -1635,9 +1647,9 @@ export const BTW_COMPOSER_COMMANDS = [
   { name: "btw:model", usage: "[<provider> <model> <api> | clear]", description: "BTW-only model override" },
   { name: "btw:thinking", usage: "[<level> | clear]", description: "BTW-only thinking override" },
   { name: "btw:ui", usage: "native|internal", description: "switch BTW surface" },
-  { name: "btw-next", usage: "[--new] [focus]", description: "read-only: clarify current state & think one step ahead" },
-  { name: "btw-grill", usage: "[--new] [focus]", description: "read-only: multi-turn thinking stress-test" },
-  { name: "btw-leader", usage: "[--new] [focus]", description: "read-only: review report clarity & likely leader questions" },
+  { name: "btw-next", usage: "[--new] [focus]", description: "read-only: gaps, thinking blind spots & next steps" },
+  { name: "btw-grill", usage: "[--new] [focus]", description: "read-only: multi-turn logic rigor & ship-readiness gate" },
+  { name: "btw-leader", usage: "[--new] [focus]", description: "read-only: report review, rewrite & leader Q&A prep" },
 ] as const;
 export type BtwComposerCommand = (typeof BTW_COMPOSER_COMMANDS)[number];
 
@@ -2811,6 +2823,69 @@ export default function (pi: ExtensionAPI) {
     notify(ctx, `${message} ${describeResolvedThinking(settings)}`, "info");
   }
 
+  const nativeProviderExtensionCache = new Map<string, string | null>();
+
+  function collectNativeProviderCandidatePaths(providerId: string): string[] {
+    const scored: Array<{ path: string; score: number }> = [];
+    const seen = new Set<string>();
+    const lowerId = providerId.toLowerCase();
+    const add = (candidatePath: string | undefined, nameHint?: string) => {
+      if (!candidatePath || seen.has(candidatePath)) return;
+      seen.add(candidatePath);
+      const lowerPath = candidatePath.toLowerCase();
+      const lowerName = (nameHint ?? "").toLowerCase();
+      let score = 0;
+      if (lowerName === lowerId) score += 4;
+      if (lowerPath.includes(`pi-${lowerId}`) || lowerPath.includes(`/${lowerId}/`)) score += 3;
+      else if (lowerPath.includes(lowerId)) score += 1;
+      scored.push({ path: candidatePath, score });
+    };
+    for (const command of pi.getCommands()) add(command.sourceInfo?.path, command.name);
+    for (const tool of pi.getAllTools()) add(tool.sourceInfo?.path, tool.name);
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((item) => item.path);
+  }
+
+  /**
+   * Instantiate a fresh, isolated native provider for the BTW child session instead of
+   * sharing the parent session's stateful native provider object (e.g. `@buyong/pi-devin`,
+   * whose `agent_settled` handler aborts all active requests in the parent's `Runs` state).
+   */
+  async function resolveIsolatedNativeProvider(
+    ctx: ExtensionCommandContext,
+    model: SessionModel,
+    agentDir: string,
+  ): Promise<{ extensionPath: string; loader: ResourceLoader } | undefined> {
+    if (!ctx.modelRegistry.getRegisteredNativeProvider(model.provider)) return undefined;
+    if (nativeProviderExtensionCache.has(model.provider)) {
+      const cached = nativeProviderExtensionCache.get(model.provider);
+      if (!cached) return undefined;
+      try {
+        const loader = await loadChildExtensionsWithNativeProvider({
+          cwd: ctx.cwd,
+          agentDir,
+          nativeProviderPath: cached,
+        });
+        return { extensionPath: cached, loader };
+      } catch {
+        nativeProviderExtensionCache.delete(model.provider);
+      }
+    }
+    const candidates = collectNativeProviderCandidatePaths(model.provider);
+    if (candidates.length === 0) {
+      nativeProviderExtensionCache.set(model.provider, null);
+      return undefined;
+    }
+    const matched = await probeIsolatedNativeProviderExtension({
+      cwd: ctx.cwd,
+      agentDir,
+      providerId: model.provider,
+      candidatePaths: candidates,
+    });
+    nativeProviderExtensionCache.set(model.provider, matched?.extensionPath ?? null);
+    return matched;
+  }
+
   async function createBtwSubSession(
     ctx: ExtensionCommandContext,
     mode: BtwThreadMode,
@@ -2827,8 +2902,11 @@ export default function (pi: ExtensionAPI) {
       agentDir,
       projectTrusted: ctx.isProjectTrusted(),
     });
-    const modelRuntimeOptions = await createBtwModelRuntimeOptions(ctx, settings.model);
-    const extensionResources = sources.length > 0 ? await loadBtwExtensionResources({
+    const isolatedProvider = await resolveIsolatedNativeProvider(ctx, settings.model, agentDir);
+    const modelRuntimeOptions = await createBtwModelRuntimeOptions(ctx, settings.model, {
+      skipParentNativeProvider: Boolean(isolatedProvider),
+    });
+    const userExtensionResources = sources.length > 0 ? await loadBtwExtensionResources({
       cwd: ctx.cwd,
       agentDir,
       sources,
@@ -2837,6 +2915,16 @@ export default function (pi: ExtensionAPI) {
         ...pi.getCommands().flatMap((command) => command.sourceInfo ? [command.sourceInfo.path] : []),
       ],
     }) : undefined;
+    const extensionResources = isolatedProvider && userExtensionResources
+      ? await loadChildExtensionsWithNativeProvider({
+          cwd: ctx.cwd,
+          agentDir,
+          nativeProviderPath: isolatedProvider.extensionPath,
+          extraExtensionPaths: userExtensionResources.getExtensions().extensions.map((ext) => ext.path),
+        })
+      : isolatedProvider?.loader ?? userExtensionResources;
+    const hasUserExtensions = !!userExtensionResources;
+    const hasExtensions = !!extensionResources;
     const sessionManager = SessionManager.inMemory(ctx.cwd);
     const seedLeafId = getMainLeafId(ctx);
     const seedMainIdle = isMainIdle(ctx);
@@ -2853,6 +2941,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     const builtinTools = BTW_TOOLS_BY_MODE[mode];
+    const baseAllowedTools = [...builtinTools, ...(mode === "tangent" ? [] : [BTW_UPDATE_TOOL])];
     let childSession: AgentSession | undefined;
     const sessionOptions: CreateAgentSessionOptions = {
       cwd: ctx.cwd,
@@ -2862,8 +2951,8 @@ export default function (pi: ExtensionAPI) {
       ...modelRuntimeOptions,
       thinkingLevel: settings.thinkingLevel,
       // Extension sessions need a live registry for tools registered at startup
-      // or later. Read-only sessions keep the structural built-in allowlist.
-      ...(extensionResources ? { noTools: "builtin" as const } : { tools: [...builtinTools, ...(mode === "tangent" ? [] : [BTW_UPDATE_TOOL])] }),
+      // or later. Read-only / provider-only sessions keep the structural built-in allowlist.
+      ...(hasUserExtensions ? { noTools: "builtin" as const } : { tools: baseAllowedTools }),
       ...(mode === "tangent" ? {} : { customTools: [createMainSessionUpdateTool(ctx)] }),
       resourceLoader: createBtwResourceLoader(
         ctx, () => childSession?.getActiveToolNames() ?? builtinTools, [BTW_SYSTEM_PROMPT], extensionResources,
@@ -2871,16 +2960,18 @@ export default function (pi: ExtensionAPI) {
     };
     const { session, extensionsResult } = await createAgentSession(sessionOptions);
     childSession = session;
-    const hasExtensions = !!extensionResources;
     if (hasExtensions) {
       try {
         if (extensionsResult.errors.length > 0) {
           throw new Error(extensionsResult.errors.map((error) => `${error.path}: ${error.error}`).join("\n"));
         }
-        const collectToolNames = () => {
+        const nativeProviderPath = isolatedProvider?.extensionPath;
+        const collectUserExtensionToolNames = () => {
+          if (!hasUserExtensions) return [];
           const builtinNames = new Set(["read", "bash", "edit", "write", "grep", "find", "ls", "powershell", BTW_UPDATE_TOOL]);
           const extensionNames = new Set<string>();
           for (const extension of extensionsResult.extensions) {
+            if (nativeProviderPath && extension.path === nativeProviderPath) continue;
             for (const name of extension.tools.keys()) {
               if (builtinNames.has(name) || extensionNames.has(name)) {
                 throw new Error(`BTW extension tool name collision: ${name}.`);
@@ -2890,7 +2981,8 @@ export default function (pi: ExtensionAPI) {
           }
           return [...extensionNames];
         };
-        session.setActiveToolsByName([...builtinTools, ...(mode === "tangent" ? [] : [BTW_UPDATE_TOOL]), ...collectToolNames()]);
+        const allowedTools = [...baseAllowedTools, ...collectUserExtensionToolNames()];
+        session.setActiveToolsByName(allowedTools);
         const startupErrors: string[] = [];
         let starting = true;
         await session.bindExtensions({
@@ -2902,7 +2994,14 @@ export default function (pi: ExtensionAPI) {
         });
         starting = false;
         if (startupErrors.length > 0) throw new Error(startupErrors.join("\n"));
-        collectToolNames();
+        if (isolatedProvider && modelRuntimeOptions.modelRuntime) {
+          await modelRuntimeOptions.modelRuntime.refresh({ allowNetwork: false });
+          const isolatedModel = new ModelRegistry(modelRuntimeOptions.modelRuntime).find(settings.model.provider, settings.model.id);
+          if (isolatedModel) await session.setModel(isolatedModel);
+        }
+        // Re-apply the strict allowlist after extension startup so provider extensions
+        // (e.g. devin sidekick) cannot inject extra tools into BTW or readonly sessions.
+        session.setActiveToolsByName([...baseAllowedTools, ...collectUserExtensionToolNames()]);
       } catch (error) {
         try {
           await session.abort();
@@ -3995,7 +4094,11 @@ export default function (pi: ExtensionAPI) {
       throw new Error(auth.ok ? `No credentials available for ${model.provider}/${model.id}.` : auth.error);
     }
 
-    const modelRuntimeOptions = await createBtwModelRuntimeOptions(ctx, model);
+    const agentDir = getAgentDir();
+    const isolatedProvider = await resolveIsolatedNativeProvider(ctx, model, agentDir);
+    const modelRuntimeOptions = await createBtwModelRuntimeOptions(ctx, model, {
+      skipParentNativeProvider: Boolean(isolatedProvider),
+    });
 
     const sessionOptions: CreateAgentSessionOptions = {
       sessionManager: SessionManager.inMemory(),
@@ -4003,11 +4106,21 @@ export default function (pi: ExtensionAPI) {
       ...modelRuntimeOptions,
       thinkingLevel: "off",
       tools: [],
-      resourceLoader: createBtwResourceLoader(ctx, [], [BTW_SUMMARIZE_SYSTEM_PROMPT]),
+      resourceLoader: createBtwResourceLoader(ctx, [], [BTW_SUMMARIZE_SYSTEM_PROMPT], isolatedProvider?.loader),
     };
     const { session } = await createAgentSession(sessionOptions);
+    const hasIsolatedProvider = Boolean(isolatedProvider);
 
     try {
+      if (hasIsolatedProvider) {
+        await session.bindExtensions({});
+        session.setActiveToolsByName([]);
+        if (modelRuntimeOptions.modelRuntime) {
+          await modelRuntimeOptions.modelRuntime.refresh({ allowNetwork: false });
+          const isolatedModel = new ModelRegistry(modelRuntimeOptions.modelRuntime).find(model.provider, model.id);
+          if (isolatedModel) await session.setModel(isolatedModel);
+        }
+      }
       await session.prompt(formatThread(thread), { source: "extension" });
 
       const response = getLastAssistantMessage(session);
@@ -4028,7 +4141,7 @@ export default function (pi: ExtensionAPI) {
       } catch {
         // Ignore abort errors during summarize session shutdown.
       }
-      session.dispose();
+      await disposeChildSession(session, hasIsolatedProvider);
     }
   }
 
@@ -4124,6 +4237,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    nativeProviderExtensionCache.clear();
     await restoreThread(ctx);
   });
 
@@ -4132,6 +4246,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
+    nativeProviderExtensionCache.clear();
     invalidateBtwLifecycle();
     clearHandoffState();
     await disposeBtwSession();
@@ -4164,21 +4279,21 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("btw-next", {
-    description: "In read-only BTW, clarify the current main-session state and think one step ahead. Add --new for a fresh BTW thread.",
+    description: "In read-only BTW, spot current gaps/blind spots and decide next steps. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-next", args, ctx);
     },
   });
 
   pi.registerCommand("btw-grill", {
-    description: "In read-only BTW, stress-test current thinking with multi-turn follow-up questions. Add --new for a fresh BTW thread.",
+    description: "In read-only BTW, multi-turn check for logic rigor, carelessness, and ship-readiness. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-grill", args, ctx);
     },
   });
 
   pi.registerCommand("btw-leader", {
-    description: "In read-only BTW, review report completeness/conciseness and anticipate leader questions. Add --new for a fresh BTW thread.",
+    description: "In read-only BTW, review report clarity, rewrite it cleanly, and anticipate leader questions. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-leader", args, ctx);
     },

@@ -55,19 +55,18 @@ test('/btw-next argument parsing, prompt builder, display collapse, and composer
     const plainPrompt = buildBtwNextPrompt('', { agentDir: emptyAgentDir });
     assert.ok(plainPrompt.includes('共通底线：'), '/btw-next default includes shared cue core');
     assert.ok(plainPrompt.includes('**一句话结论**'));
-    assert.ok(plainPrompt.includes('**现状速览**'));
-    assert.ok(plainPrompt.includes('**往前多想一步**'));
-    assert.ok(plainPrompt.includes('**下一步**'));
+    assert.ok(plainPrompt.includes('**现状与不足**'));
+    assert.ok(plainPrompt.includes('**思考缺陷补全**'));
+    assert.ok(plainPrompt.includes('**下一步做什么**'));
     assert.ok(!plainPrompt.includes('焦点：'));
     assert.equal(displayBtwPrompt(plainPrompt), '/btw-next');
 
     const focusedPrompt = buildBtwNextPrompt('check "concurrency" & <retry>', { agentDir: emptyAgentDir });
     assert.ok(focusedPrompt.includes('共通底线：'), '/btw-next focused default includes shared cue core');
     assert.ok(focusedPrompt.includes('焦点：check "concurrency" & <retry>'));
-    assert.ok(focusedPrompt.includes('**相关现状**'));
-    assert.ok(focusedPrompt.includes('**关键点 / 坑在哪**'));
-    assert.ok(focusedPrompt.includes('**建议怎么做**'));
-    assert.ok(!focusedPrompt.includes('**现状速览**'));
+    assert.ok(focusedPrompt.includes('**当前不足与思考缺陷**'));
+    assert.ok(focusedPrompt.includes('**下一步做什么**'));
+    assert.ok(!focusedPrompt.includes('**现状与不足**'));
     assert.equal(displayBtwPrompt(focusedPrompt), '/btw-next check "concurrency" & <retry>');
 
     // Local override at <agentDir>/btw-next.md supports {{focus}}, prepends core, and still collapses in displayBtwPrompt.
@@ -121,11 +120,11 @@ test('/btw-next argument parsing, prompt builder, display collapse, and composer
   // /btw-grill and /btw-leader presets + composer aliases + display collapse
   const { buildBtwPresetPrompt } = await loadBtwModule();
   const grillPrompt = buildBtwPresetPrompt('btw-grill', 'check cache races', { agentDir: '/nonexistent-dir' });
-  assert.ok(grillPrompt.includes('共通底线：') && grillPrompt.includes('思维压力测试搭档') && grillPrompt.includes('check cache races'));
+  assert.ok(grillPrompt.includes('共通底线：') && grillPrompt.includes('逻辑把关与防粗心搭档') && grillPrompt.includes('check cache races'));
   assert.equal(displayBtwPrompt(grillPrompt), '/btw-grill check cache races');
 
   const leaderPrompt = buildBtwPresetPrompt('btw-leader', '', { agentDir: '/nonexistent-dir' });
-  assert.ok(leaderPrompt.includes('共通底线：') && leaderPrompt.includes('领导看到后会当场问什么'));
+  assert.ok(leaderPrompt.includes('共通底线：') && leaderPrompt.includes('可直接发送的改写版') && leaderPrompt.includes('领导看完最可能当场追问'));
   assert.equal(displayBtwPrompt(leaderPrompt), '/btw-leader');
 
   assert.deepEqual(parseComposerCommand('/btw-grill focus'), { name: 'btw-grill', args: 'focus' });
@@ -253,7 +252,7 @@ test('/btw-next, /btw-grill, and /btw-leader run read-only in BTW without pollut
     const req3Serialized = JSON.stringify(requests[2]);
     assert.ok(req3Serialized.includes('check cache') && req3Serialized.includes('ANALYSIS_2'), 'Existing read-only BTW thread preserved');
     assert.ok(req3Serialized.includes('<main-session-update ') && req3Serialized.includes('MAIN_NEW_PROGRESS'), 'Latest main-session progress auto-synced');
-    assert.ok(req3Serialized.includes('**相关现状**') && req3Serialized.includes('焦点：check deployment risks'), 'Focused /btw-next prompt injected');
+    assert.ok(req3Serialized.includes('**当前不足与思考缺陷**') && req3Serialized.includes('焦点：check deployment risks'), 'Focused /btw-next prompt injected');
 
     const lastUser3 = requests[2].filter(m => m.role === 'user').pop().content.map(c => c.text).join('');
     assert.equal(displayBtwPrompt(lastUser3), '↻ main session synced\n/btw-next check deployment risks');
