@@ -3866,9 +3866,12 @@ export default function (pi: ExtensionAPI) {
       notify(ctx, blocked, "warning");
       return;
     }
-    if (useNativeSurface() && canRenderBtwOverlay(ctx) && !overlayRuntime) {
+    const interactive = canRenderBtwOverlay(ctx);
+    if (interactive && !overlayRuntime) {
       await ensureOverlay(ctx);
-      if (!(overlayRuntime as OverlayRuntime | null)?.native) return; // Failed native launch must not start an invisible model request.
+      if (useNativeSurface() && !(overlayRuntime as OverlayRuntime | null)?.native) {
+        return; // Failed native launch must not start an invisible model request.
+      }
     }
     const generation = btwLifecycleGeneration;
     const submission = btwSubmissionQueue.then(async () => {
@@ -3877,8 +3880,19 @@ export default function (pi: ExtensionAPI) {
       }
       await executeBtw(ctx, question, saveRequested, mode, generation, options);
     });
-    btwSubmissionQueue = submission.catch(() => {});
-    await submission;
+    btwSubmissionQueue = submission.catch((error) => {
+      if (interactive && generation === btwLifecycleGeneration) {
+        const message = error instanceof Error ? error.message : String(error);
+        setOverlayStatus(`BTW error: ${message}`, ctx);
+        notify(ctx, `BTW error: ${message}`, "error");
+      }
+    });
+    // In interactive TUI, detach after opening the BTW surface and enqueuing work so Pi's
+    // main input loop returns to getUserInput() immediately instead of blocking and
+    // silently swallowing main-window messages into pendingUserInputs.
+    if (!interactive) {
+      await submission;
+    }
   }
 
   async function executeBtw(
