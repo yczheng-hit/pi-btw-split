@@ -241,7 +241,7 @@ test('real extension uses a separate authenticated surface; reuse, draft, shortc
     await waitFrame(lines => lines.some(line => stripTerminalSequences(line).includes('离线回答 1')));
     assert.equal(requests.length, 1, 'Repeated Enter with an empty composer never duplicates a request');
     assert.equal(mainWidgetWrites, mainUpdatesBeforePrompt, 'Native stream/input must not request a main Pi widget repaint');
-    assert.deepEqual(requests[0].tools.sort(), ['find', 'grep', 'ls', 'main_session_update', 'read']);
+    assert.deepEqual(requests[0].tools.sort(), ['find', 'grep', 'ls', 'main_session_update', 'read', 'recall_lessons']);
     const firstContext = JSON.stringify(requests[0].context.messages);
     assert.ok(firstContext.includes('main-session-snapshot') && firstContext.includes('MAIN_SEED_ONLY'), 'Budgeted main-session snapshot');
     assert.equal(savedEntries.filter(e => e.data?.question === '只读问题').length, 1);

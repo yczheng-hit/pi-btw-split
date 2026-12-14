@@ -54,19 +54,17 @@ test('/btw-next argument parsing, prompt builder, display collapse, and composer
   try {
     const plainPrompt = buildBtwNextPrompt('', { agentDir: emptyAgentDir });
     assert.ok(plainPrompt.includes('共通底线：'), '/btw-next default includes shared cue core');
-    assert.ok(plainPrompt.includes('**一句话结论**'));
-    assert.ok(plainPrompt.includes('**现状与不足**'));
-    assert.ok(plainPrompt.includes('**思考缺陷补全**'));
-    assert.ok(plainPrompt.includes('**下一步做什么**'));
+    assert.ok(plainPrompt.includes('已知事实') && plainPrompt.includes('探索假设') && plainPrompt.includes('已确认结论'));
+    assert.ok(plainPrompt.includes('不把赞同当验证'));
+    assert.ok(plainPrompt.includes('2–4 个真正有区别的探索方向'));
+    assert.ok(plainPrompt.includes('**为什么值得探索**') && plainPrompt.includes('**怎样开始**'));
     assert.ok(!plainPrompt.includes('焦点：'));
     assert.equal(displayBtwPrompt(plainPrompt), '/btw-next');
 
     const focusedPrompt = buildBtwNextPrompt('check "concurrency" & <retry>', { agentDir: emptyAgentDir });
     assert.ok(focusedPrompt.includes('共通底线：'), '/btw-next focused default includes shared cue core');
     assert.ok(focusedPrompt.includes('焦点：check "concurrency" & <retry>'));
-    assert.ok(focusedPrompt.includes('**当前不足与思考缺陷**'));
-    assert.ok(focusedPrompt.includes('**下一步做什么**'));
-    assert.ok(!focusedPrompt.includes('**现状与不足**'));
+    assert.ok(focusedPrompt.includes('**为什么值得探索**') && focusedPrompt.includes('**怎样开始**'));
     assert.equal(displayBtwPrompt(focusedPrompt), '/btw-next check "concurrency" & <retry>');
 
     // Local override at <agentDir>/btw-next.md supports {{focus}}, prepends core, and still collapses in displayBtwPrompt.
@@ -118,14 +116,29 @@ test('/btw-next argument parsing, prompt builder, display collapse, and composer
   assert.equal(resolveComposerPrefix('/btw-n').kind, 'prompt');
 
   // /btw-grill and /btw-leader presets + composer aliases + display collapse
-  const { buildBtwPresetPrompt } = await loadBtwModule();
+  const { buildBtwPresetPrompt, buildBtwRoleFollowUpPrompt, inferBtwPresetRole } = await loadBtwModule();
   const grillPrompt = buildBtwPresetPrompt('btw-grill', 'check cache races', { agentDir: '/nonexistent-dir' });
-  assert.ok(grillPrompt.includes('共通底线：') && grillPrompt.includes('逻辑把关与防粗心搭档') && grillPrompt.includes('check cache races'));
+  assert.ok(grillPrompt.includes('共通底线：') && grillPrompt.includes('只读追问搭档') && grillPrompt.includes('check cache races'));
+  assert.ok(grillPrompt.includes('逻辑漏洞') && grillPrompt.includes('缺少证据') && grillPrompt.includes('表达不清'));
   assert.equal(displayBtwPrompt(grillPrompt), '/btw-grill check cache races');
 
-  const leaderPrompt = buildBtwPresetPrompt('btw-leader', '', { agentDir: '/nonexistent-dir' });
-  assert.ok(leaderPrompt.includes('共通底线：') && leaderPrompt.includes('可直接发送的改写版') && leaderPrompt.includes('领导看完最可能当场追问'));
+  const switchedNext = buildBtwPresetPrompt('btw-next', '', { agentDir: '/nonexistent-dir', previousPreset: 'btw-grill' });
+  assert.ok(switchedNext.includes('<btw-role-switch from="btw-grill" to="btw-next">'), 'role switch directive injected');
+  assert.ok(switchedNext.includes('不把之前角色与当前角色的赞同当作独立验证'));
+  assert.equal(displayBtwPrompt(switchedNext), '/btw-next');
+
+  const leaderPrompt = buildBtwPresetPrompt('btw-leader', '', { agentDir: '/nonexistent-dir', previousPreset: 'btw-next' });
+  assert.ok(leaderPrompt.includes('共通底线：') && leaderPrompt.includes('<btw-role-switch from="btw-next" to="btw-leader">'));
+  assert.ok(leaderPrompt.includes('可直接使用版本') && leaderPrompt.includes('[待补：…]'));
   assert.equal(displayBtwPrompt(leaderPrompt), '/btw-leader');
+
+  const followUp = buildBtwRoleFollowUpPrompt('btw-grill', '因为缓存 TTL 是 60s', { agentDir: '/nonexistent-dir' });
+  assert.ok(followUp.includes('<btw-role-continue role="btw-grill">'));
+  assert.equal(displayBtwPrompt(followUp), '因为缓存 TTL 是 60s');
+  const syncedFollowUp = `<main-session-update rounds="1" main-status="idle">\nUSER: hi\n</main-session-update>\n\n${followUp}`;
+  assert.equal(displayBtwPrompt(syncedFollowUp), '↻ main session synced\n因为缓存 TTL 是 60s');
+  assert.equal(inferBtwPresetRole('/btw-leader q3'), 'btw-leader');
+  assert.equal(inferBtwPresetRole('plain question'), null);
 
   assert.deepEqual(parseComposerCommand('/btw-grill focus'), { name: 'btw-grill', args: 'focus' });
   assert.deepEqual(parseComposerCommand('/grill focus'), { name: 'btw-grill', args: 'focus' });
@@ -227,7 +240,7 @@ test('/btw-next, /btw-grill, and /btw-leader run read-only in BTW without pollut
     assert.ok(commands.has('btw-next'), '/btw-next command registered');
 
     const assertReadOnlyTools = (tools, label) => {
-      assert.deepEqual(tools, ['find', 'grep', 'ls', 'main_session_update', 'read'], `${label}: strictly read-only tools`);
+      assert.deepEqual(tools, ['find', 'grep', 'ls', 'main_session_update', 'read', 'recall_lessons'], `${label}: strictly read-only tools`);
     };
 
     // 1. Existing contextual /btw turn (has write tools)
@@ -252,23 +265,29 @@ test('/btw-next, /btw-grill, and /btw-leader run read-only in BTW without pollut
     const req3Serialized = JSON.stringify(requests[2]);
     assert.ok(req3Serialized.includes('check cache') && req3Serialized.includes('ANALYSIS_2'), 'Existing read-only BTW thread preserved');
     assert.ok(req3Serialized.includes('<main-session-update ') && req3Serialized.includes('MAIN_NEW_PROGRESS'), 'Latest main-session progress auto-synced');
-    assert.ok(req3Serialized.includes('**当前不足与思考缺陷**') && req3Serialized.includes('焦点：check deployment risks'), 'Focused /btw-next prompt injected');
-
     const lastUser3 = requests[2].filter(m => m.role === 'user').pop().content.map(c => c.text).join('');
+    assert.ok(lastUser3.includes('<btw-role-switch from="btw-grill" to="btw-next">'), 'Role switch from grill to next explicitly overrides previous role');
+    assert.ok(lastUser3.includes('2–4 个真正有区别的探索方向') && lastUser3.includes('焦点：check deployment risks'), 'Focused /btw-next prompt injected');
     assert.equal(displayBtwPrompt(lastUser3), '↻ main session synced\n/btw-next check deployment risks');
 
-    // Persisted btw-thread-entry stores the compact label, not the boilerplate prompt
+    // Persisted btw-thread-entry stores the compact label and active presetRole, not the boilerplate prompt
     const threadEntries = branch.filter(e => e.customType === 'btw-thread-entry');
     assert.equal(threadEntries.at(-1).data.question, '/btw-next check deployment risks');
+    assert.equal(threadEntries.at(-1).data.presetRole, 'btw-next');
 
     // Main session was never sent any user messages
     assert.equal(mainMessages.length, 0);
 
-    // 3b. /btw-leader also runs in read-only mode and reuses the open read-only thread
+    // 3b. /btw-leader also runs in read-only mode, reuses the open read-only thread, and overrides /btw-next
     await commands.get('btw-leader').handler('q3 review', ctx);
     assert.equal(requests.length, 4);
     assertReadOnlyTools(requestTools[3], '/btw-leader');
+    const lastUser4 = requests[3].filter(m => m.role === 'user').pop().content.map(c => c.text).join('');
+    const req4LeaderSerialized = JSON.stringify(requests[3]);
+    assert.ok(lastUser4.includes('<btw-role-switch from="btw-next" to="btw-leader">'), 'Role switch from next to leader explicitly overrides previous role');
+    assert.ok(req4LeaderSerialized.includes('check cache') && req4LeaderSerialized.includes('check deployment risks'), 'Earlier thread history preserved across grill -> next -> leader');
     assert.equal(branch.filter(e => e.customType === 'btw-thread-entry').at(-1).data.question, '/btw-leader q3 review');
+    assert.equal(branch.filter(e => e.customType === 'btw-thread-entry').at(-1).data.presetRole, 'btw-leader');
 
     // 4. /btw-next --new resets the BTW thread cleanly (drops prior exchanges, keeps fresh main snapshot, stays read-only)
     await commands.get('btw-next').handler('--new', ctx);

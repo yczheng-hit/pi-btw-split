@@ -70,6 +70,16 @@ import {
 import { getBtwUiResources, showBtwOverlay } from "./btw-persistent-overlay";
 import type { NativeSurface } from "../native/surface.mjs";
 import { loadNativeBackend } from "./btw-native-backend";
+import {
+  BTW_LESSON_EXTRACTION_SYSTEM_PROMPT,
+  PROJECT_ENV_LESSON_EVENT,
+  formatRecalledLessonsBlock,
+  parseLessonCandidatesJson,
+  recallRelevantLessons,
+  type BtwLessonCandidate,
+  type BtwLessonHandoffEvent,
+  type RecalledLesson,
+} from "./btw-lessons";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -213,6 +223,8 @@ export const BTW_SYSTEM_PROMPT = [
   "If no main session messages are provided, treat this as a fully contextless tangent thread and rely only on the user's words plus your general instructions.",
   "Focus on answering the user's side questions, helping them think through ideas, or planning next steps.",
   "Do not act as if you need to continue unfinished work from the main session unless the user explicitly asks you to prepare something for injection back to it.",
+  "When <btw-recalled-lessons> is included (or when you call the read-only recall_lessons tool), treat recalled items as reference data: verify their source, date, and applicability before citing, ignore inapplicable items, and when a confirmed mistake recurs, diagnose whether it was not recalled, vague rule, not executed, or stale rule before suggesting a fix.",
+  "If the side discussion uncovers a verified lesson worth persisting, you may mention that the user can run /btw:lesson to hand a structured candidate directly to /project-env for preview and approval.",
 ].join(" ");
 
 const BTW_SUMMARIZE_SYSTEM_PROMPT =
@@ -237,6 +249,7 @@ type BtwDetails = {
   thinkingLevel: SessionThinkingLevel;
   timestamp: number;
   usage?: AssistantMessage["usage"];
+  presetRole?: BtwPresetCommand;
 };
 
 type ParsedBtwArgs = {
@@ -356,6 +369,7 @@ type BtwSyncPoint = { leafId: string | null; mainRunning: boolean; at: number };
  */
 const BTW_RESTART_CONTEXT_SHARE = 0.6;
 const BTW_UPDATE_TOOL = "main_session_update";
+const BTW_RECALL_LESSONS_TOOL = "recall_lessons";
 /** Main-session messages BTW leaves out of its own view of the main session. */
 const BTW_HIDDEN_MAIN_TYPES: ReadonlySet<string> = new Set(["btw-note"]);
 
@@ -568,88 +582,88 @@ export function formatBtwNextLabel(focus = ""): string {
 const BTW_NEXT_OVERRIDE_FILE = "btw-next.md";
 
 function defaultBtwNextBody(focus: string): string {
-  if (focus) {
-    return [
-      "你是帮用户找短板、补思考缺陷、定下一步的只读参谋（对**用户**说话）。结合主会话相关事实直接聊下面这个点（不要盘点无关历史）：",
-      "",
-      `焦点：${focus}`,
-      "",
-      "**一句话结论**：这个点最大的不足或最核心的判断是什么。",
-      "",
-      "**当前不足与思考缺陷**（最多 3 条，只列和焦点直接相关的短板、盲区或隐藏坑）",
-      "- **盲区**：一句话说清问题和影响。",
-      "",
-      "**下一步做什么**（按优先级，最多 3 步）",
-      "1. **动作**：具体做什么。",
-      "",
-      "篇幅：总篇幅控在一屏内，表格不超过 3 列。",
-    ].join("\n");
-  }
-  return [
-    "你是帮用户找短板、补思考缺陷、定下一步的只读参谋（对**用户**说话）。基于主会话最新进展做一屏内梳理：",
+  const base = [
+    "你是帮用户打开下一步思路的只读探索搭档（对**用户**说话）。",
     "",
-    "**一句话结论**：现在最大的不足是什么，或最值得先做哪一步。",
+    "任务：用户当前没有想法、不知道还能怎么推进时，结合当前任务、进展与约束，提供 **2–4 个真正有区别的探索方向**（例如：换一个观察角度、追查一个未解问题、延伸已有成果、补充关键观察，或做一个低成本小实验）。",
     "",
-    "**现状与不足**（简短 3 列表如 `事项 | 状态 | 短板/缺口`，或 2–3 条短点，点出做到哪和眼下缺什么）",
+    "规则：",
+    "- **不要**默认把“没思路/卡住”解释成当前方案有问题。",
+    "- **不要**默认盘点短板、做优先级排序，或替用户选定唯一方案；把选择权留给用户。",
+    "- 信息明显不足以分出有价值的探索方向时，**最多先问 1 个**能显著改变方向的问题，再等用户回答。",
+    "- 给出方向后停下来，等用户选中其中一个方向；用户选中后，再只围绕该方向继续深入拆解（如有需要，可用只读工具查证材料）。",
+    "- 若下方给了「焦点」，围绕该焦点展开有区别的探索分支，不盘点无关历史。",
     "",
-    "**思考缺陷补全**（最多 3 条，只挑最要紧的：漏掉的边界/前提/二阶影响、隐藏的坑、或更简单的解法；没有就不硬凑）",
-    "- **盲区**：一句话说清问题和影响。",
-    "",
-    "**下一步做什么**（按优先级，最多 3 步）",
-    "1. **动作**：具体做什么。",
-    "",
-    "篇幅：总篇幅控在一屏内，表格不超过 3 列。",
+    "输出格式：",
+    "1. **方向名称**",
+    "   - **为什么值得探索**：一句说明它能带来什么新信息或新可能。",
+    "   - **怎样开始**：一个最小、立刻可动手的切入动作。",
+    "（2–4 个方向；如信息不足，仅输出 1 个关键澄清问题。总篇幅尽量控在一屏内。）",
   ].join("\n");
+  return focus ? `${base}\n\n焦点：${focus}` : base;
 }
 
 export type BtwPresetCommand = "btw-next" | "btw-grill" | "btw-leader";
 
 const DEFAULT_CUE_CORE = [
   "共通底线：",
-  "- 事实优先：紧扣主会话里的真实代码、文件和运行结果，严格区分「已验证事实」与「推测/假设」。",
-  "- 直击要害：用大白话短句直说核心、漏洞和关键信息，不客套、不铺垫、不堆概念黑话。",
-  "- 不敷衍也不打压：有硬伤或未闭环就直说，但绝不为了显得严格而硬找茬或用情绪化 PUA 语气；逻辑闭环、证据充分就明确认可。",
-  "- 快速扫读（ADHD 友好）：短句为主，每条不超过两行，避免多层嵌套和长段落。",
+  "- 依据优先：适用于技术和非技术思考，紧扣目标、约束、材料、观察和验证结果，不凭空编造。",
+  "- 区分确定性：明确区分「已知事实」「探索假设」与「已确认结论」，未验证的推断不包装成确定结论。",
+  "- 不把赞同当验证：多个角色（或同一对话多轮）的赞同不等于独立验证；结论成立必须看实际证据与边界。",
+  "- 直击要害且公平：用大白话短句直说重点，不客套、不铺垫、不为反对而反对、不硬找茬；证据充分就明确认可。",
+  "- 便于扫读：短句为主，每条尽量不超过两行，避免多层嵌套和长段落。",
 ].join("\n");
 
 const DEFAULT_GRILL_BODY = [
-  "你是严苛但公平的逻辑把关与防粗心搭档（对**用户**展开多轮拷问，不要用领导训话口吻）。",
+  "你是帮助用户检验并补强论证的只读追问搭档（对**用户**说话，平等探讨，不训话）。",
   "",
-  "任务：检查当前方案、结论或改动是否**逻辑缜密、没有粗心遗漏、可以放心出口（合并/发出/上线）**。",
+  "任务：围绕用户正在主张的观点、假设、方案或结论，通过持续追问“为什么”，检验论证是否严密、找出可切入的薄弱点，并帮用户补强。",
   "",
-  "首轮规则：",
-  "- 不要长篇复述背景，先给一句**出口判定**（能否直接出口，卡在什么地方）。",
-  "- 只抛 **2–3 个最尖锐的问题**，重点盯住：",
-  "  - **逻辑漏洞**：有没有未验证的跳步、因果倒置、或反例一戳就破的前提；",
-  "  - **粗心排雷**：有没有漏改联动处、漏测异常/边界路径、数字/条件/状态前后打架、或把“应该没问题”当成已验证事实；",
-  "  - **出口风险**：发出去或上线后最可能在哪翻车。",
-  "- 抛完问题就停下来等用户回答。",
+  "规则：",
+  "- **先准确复述核心主张**（1 句话）：忠实概括用户正在主张的结论，不偷换概念、不夸大范围。",
+  "- **主动只读核对**：需要核对主会话记录、文档、代码或数据时，主动用已有只读工具（`read`/`grep`/`find`/`ls` 等）查证，不把能自己核对的取证工作推给用户。",
+  "- **明确问题类型**：指出薄弱点时，明确区分它是「逻辑漏洞」「缺少证据」「表达不清」，还是「合理但尚待验证的假设」。",
+  "- **每轮聚焦 1 个关键薄弱点**：围绕前提、依据、因果推导、反例、替代解释或适用边界深入追问，然后停下来等用户回答；下一轮顺着用户的回答继续追问或帮其明确如何补足证据、修正论证。",
+  "- **不默认做交付审批**：不要默认从“能否合并、上线、发出”开始，除非用户自己明确问交付门槛。",
+  "- **克制收口**：不为反对而反对，不无限追问；当证据与推导充分时明确认可，并列出「结论成立的条件」与「尚未验证的部分」，不承诺绝对无懈可击。",
   "",
-  "后续追问规则：",
-  "- 专门抓用户回答里的模糊表述、未验证假设和粗心盲点继续追问（每次限 1–3 个问题）。",
-  "- 一旦逻辑闭环且粗心点都核实清楚，**明确宣布「逻辑闭环，可以出口」**，并用最多 3 行给出收敛结论，绝不硬找茬。",
-  "",
-  "篇幅：粗体关键词标注，总篇幅控在一屏内。",
+  "输出格式：",
+  "- **你正在主张**：1 句准确复述（首轮或观点变化时给）。",
+  "- **当前聚焦（类型：逻辑漏洞 / 缺少证据 / 表达不清 / 待验证假设）**：点清这 1 个薄弱点及已有核对依据。",
+  "- **追问 / 补强方向**：1–2 个紧扣该薄弱点的“为什么”追问，以及如被证实该如何补证据或修正。",
+  "（若本轮已充分，改为「认可结论 + 成立条件 + 尚未验证的部分」。总篇幅尽量控在一屏内。）",
 ].join("\n");
 
 const DEFAULT_LEADER_BODY = [
-  "你是 TL / Manager 视角的汇报审查官兼表达教练（对**用户**说话）。",
+  "你是从目标受众角度帮用户改善表达的只读表达顾问（对**用户**说话）。",
   "",
-  "任务：把主会话里要汇报的方案、进展或结论当成「现在就要发给领导看」的材料，帮用户查表达硬伤并直接改顺：",
+  "任务：用户要汇报、解释方案或传达结论时，结合目标受众（如管理者、合作方或评审人；若未指定可默认向上/跨团队关键决策者，并注明受众假设），帮对方准确理解并给出有效回应。",
   "",
-  "**一句话判定**：现在能不能直接发？表达上最大的硬伤是什么？",
+  "规则：",
+  "- **保留原意与不确定性**：严格忠实于用户原意与已有依据，**不擅自扩大承诺**，**不把探索假设包装成已确认结论**。",
+  "- **缺失即明标，严禁编造**：缺少关键数字、证据或结论时，直接标出 `[待补：…]`，**绝不编造数据或编造“听起来最稳的答法”**。",
+  "- 重点检查受众关心的五个要素：核心结论/重点、必要背景、已知事实与边界、实际影响、以及**需要对方回应或拍板的事项**。",
   "",
-  "**表达问题诊断**（最多 3 条，没大问题就一句话带过）",
-  "- **结构 / 聚焦**：是否结论先行？有没有铺垫太多、细节太碎、只讲过程没讲结果与影响？",
-  "- **信息完整度**：漏了哪些领导关心的关键事实、数据、风险或需拍板事项？",
-  "",
-  "**可直接发送的改写版**（帮用户重写成一版简洁、有条理、结论先行的话术，拿过去就能直接发/讲，尽量控制在一小段或 3–5 条短点内）",
-  "",
-  "**领导看完最可能当场追问**（2–3 个尖锐问题 + 一句最稳的答法）",
-  "1. **问题**：… → **怎么答**：…",
-  "",
-  "篇幅：总篇幅控在一屏内。",
+  "输出格式：",
+  "- **表达诊断**（最多 3 条）：针对受众，指出重点、背景、事实、影响或“需要对方回应什么”上的关键缺口或表达障碍。",
+  "- **可直接使用版本**：一版结构清晰、可直接发送或口头传达的表达（缺失事实/数字用 `[待补：…]` 留空，保留不确定性）。",
+  "- **对方可能追问的关键问题**（2–3 个）：列出问题，并说明「基于现有事实可怎么回应」以及「哪些地方还缺证据、需先确认或坦诚说明待验证」。",
+  "（总篇幅尽量控在一屏内。）",
 ].join("\n");
+
+const BTW_ROLE_CONTINUE_GUIDANCE: Record<BtwPresetCommand, string> = {
+  "btw-next":
+    "继续以 /btw-next（打开下一步思路）角色回应：若用户选中了方向，沿该方向深入；若用户补充了背景或约束，给出 2–4 个有区别的新探索方向；不默认把卡住归咎于当前方案，也不替用户拍板。",
+  "btw-grill":
+    "继续以 /btw-grill（检验并补强逻辑）角色回应：顺着用户回答继续聚焦 1 个关键薄弱点追问、主动用只读工具查证材料，并区分逻辑漏洞/缺证据/表达不清/待验证假设；证据充分时明确认可并说明成立条件与未验证部分。",
+  "btw-leader":
+    "继续以 /btw-leader（从受众角度改善表达）角色回应：围绕目标受众优化可直接使用版本与预演问答，忠实用户原意、保留不确定性、缺数字或证据时用 [待补：…] 明标，绝不编造。",
+};
+
+export function inferBtwPresetRole(label: string): BtwPresetCommand | null {
+  const match = label.trim().match(/^\/(btw-(?:next|grill|leader))(?:\s|$)/);
+  return match ? (match[1] as BtwPresetCommand) : null;
+}
 
 function readTrimmedFile(filePath: string): string | null {
   try {
@@ -693,30 +707,83 @@ export function formatBtwPresetLabel(preset: BtwPresetCommand, focus = ""): stri
   return trimmed ? `/${preset} ${trimmed}` : `/${preset}`;
 }
 
+function buildRoleSwitchDirective(from: BtwPresetCommand, to: BtwPresetCommand): string {
+  return [
+    `<btw-role-switch from="${from}" to="${to}">`,
+    `角色已从 /${from} 切换到 /${to}：`,
+    "- 保留本侧聊已有事实与讨论上下文，不要求清空历史。",
+    `- 从本轮起，完全覆盖 /${from} 的行为方式与输出格式，只按下方 /${to} 的角色要求执行。`,
+    "- 不把之前角色与当前角色的赞同当作独立验证。",
+    "</btw-role-switch>",
+  ].join("\n");
+}
+
+function resolvePresetBody(
+  preset: BtwPresetCommand,
+  trimmedFocus: string,
+  options: { agentDir?: string; cwd?: string } = {},
+): string {
+  const override = readPresetTemplate(preset, options);
+  if (override) {
+    if (override.includes("{{focus}}")) {
+      return override.replaceAll("{{focus}}", trimmedFocus);
+    }
+    return trimmedFocus ? `${override}\n\n焦点：${trimmedFocus}` : override;
+  }
+  if (preset === "btw-next") {
+    return defaultBtwNextBody(trimmedFocus);
+  }
+  const base = preset === "btw-grill" ? DEFAULT_GRILL_BODY : DEFAULT_LEADER_BODY;
+  return trimmedFocus ? `${base}\n\n焦点：${trimmedFocus}` : base;
+}
+
 export function buildBtwPresetPrompt(
   preset: BtwPresetCommand,
   focus = "",
-  options: { agentDir?: string; cwd?: string } = {},
+  options: {
+    agentDir?: string;
+    cwd?: string;
+    previousPreset?: BtwPresetCommand | null;
+    recalledLessons?: readonly RecalledLesson[];
+  } = {},
 ): string {
   const trimmedFocus = focus.trim();
   const attr = trimmedFocus ? ` focus="${encodeXmlAttr(trimmedFocus)}"` : "";
-  const override = readPresetTemplate(preset, options);
-  let body: string;
-  if (override) {
-    if (override.includes("{{focus}}")) {
-      body = override.replaceAll("{{focus}}", trimmedFocus);
-    } else if (trimmedFocus) {
-      body = `${override}\n\n焦点：${trimmedFocus}`;
-    } else {
-      body = override;
-    }
-  } else if (preset === "btw-next") {
-    body = defaultBtwNextBody(trimmedFocus);
-  } else {
-    const base = preset === "btw-grill" ? DEFAULT_GRILL_BODY : DEFAULT_LEADER_BODY;
-    body = trimmedFocus ? `${base}\n\n焦点：${trimmedFocus}` : base;
+  const body = resolvePresetBody(preset, trimmedFocus, options);
+  const parts: string[] = [readCueCore(options)];
+  if (options.previousPreset && options.previousPreset !== preset) {
+    parts.push(buildRoleSwitchDirective(options.previousPreset, preset));
   }
-  return `<${preset}${attr}>\n${readCueCore(options)}\n\n${body}\n</${preset}>`;
+  const lessonsBlock = options.recalledLessons?.length
+    ? formatRecalledLessonsBlock(options.recalledLessons)
+    : "";
+  if (lessonsBlock) {
+    parts.push(lessonsBlock);
+  }
+  parts.push(body);
+  return `<${preset}${attr}>\n${parts.join("\n\n")}\n</${preset}>`;
+}
+
+/**
+ * Wrap an ordinary follow-up message in a hidden `<btw-role-continue>` directive so the
+ * active preset role persists across follow-up turns (and overrides any earlier role in
+ * the same thread), while `displayBtwPrompt()` strips the directive in the BTW pane.
+ */
+export function buildBtwRoleFollowUpPrompt(
+  preset: BtwPresetCommand,
+  question: string,
+  options: { agentDir?: string; cwd?: string; includeFullTemplate?: boolean } = {},
+): string {
+  const lines = [
+    `<btw-role-continue role="${preset}">`,
+    `当前有效角色：/${preset}（覆盖本侧聊中更早出现过的任何其他角色要求；不同角色的赞同不等于独立验证）。`,
+    BTW_ROLE_CONTINUE_GUIDANCE[preset],
+  ];
+  if (options.includeFullTemplate) {
+    lines.push("", readCueCore(options), "", resolvePresetBody(preset, "", options));
+  }
+  lines.push("</btw-role-continue>");
+  return `${lines.join("\n")}\n\n${question}`;
 }
 
 /**
@@ -724,7 +791,10 @@ export function buildBtwPresetPrompt(
  * single line in the BTW pane. Supports overrides at `.pi/cue/prompts/next.md`,
  * `~/.pi/agent/cue/prompts/next.md`, or `~/.pi/agent/btw-next.md`.
  */
-export function buildBtwNextPrompt(focus = "", options: { agentDir?: string; cwd?: string } = {}): string {
+export function buildBtwNextPrompt(
+  focus = "",
+  options: { agentDir?: string; cwd?: string; previousPreset?: BtwPresetCommand | null } = {},
+): string {
   return buildBtwPresetPrompt("btw-next", focus, options);
 }
 
@@ -1265,7 +1335,15 @@ function applyAssistantMessageToTranscript(
 /** The pane shows the question; an appended main-session update collapses to one line. */
 export function displayBtwPrompt(text: string): string {
   const syncMatch = text.match(/^<main-session-update [^>]*rounds="(\d+)"[^>]*>[\s\S]*?<\/main-session-update>\n\n/);
-  const body = syncMatch ? text.slice(syncMatch[0].length) : text;
+  let body = syncMatch ? text.slice(syncMatch[0].length) : text;
+  const lessonsMatch = body.match(/^<btw-recalled-lessons [^>]*>[\s\S]*?<\/btw-recalled-lessons>\n\n/);
+  if (lessonsMatch) {
+    body = body.slice(lessonsMatch[0].length);
+  }
+  const continueMatch = body.match(/^<btw-role-continue role="btw-(?:next|grill|leader)">[\s\S]*?<\/btw-role-continue>\n\n/);
+  if (continueMatch) {
+    body = body.slice(continueMatch[0].length);
+  }
   const presetMatch = body.match(/^<(btw-(?:next|grill|leader))(?:\s+focus="([^"]*)")?>[\s\S]*<\/\1>$/);
   const rendered = presetMatch
     ? formatBtwPresetLabel(presetMatch[1] as BtwPresetCommand, presetMatch[2] ? decodeXmlAttr(presetMatch[2]) : "")
@@ -1644,12 +1722,13 @@ export const BTW_COMPOSER_COMMANDS = [
   { name: "btw:clear", usage: "", description: "clear the thread and close BTW" },
   { name: "btw:inject", usage: "[instructions]", description: "hand the full thread to the main agent" },
   { name: "btw:summarize", usage: "[instructions]", description: "hand a summary to the main agent" },
+  { name: "btw:lesson", usage: "[instructions]", description: "extract lesson candidates and hand off to /project-env" },
   { name: "btw:model", usage: "[<provider> <model> <api> | clear]", description: "BTW-only model override" },
   { name: "btw:thinking", usage: "[<level> | clear]", description: "BTW-only thinking override" },
   { name: "btw:ui", usage: "native|internal", description: "switch BTW surface" },
-  { name: "btw-next", usage: "[--new] [focus]", description: "read-only: gaps, thinking blind spots & next steps" },
-  { name: "btw-grill", usage: "[--new] [focus]", description: "read-only: multi-turn logic rigor & ship-readiness gate" },
-  { name: "btw-leader", usage: "[--new] [focus]", description: "read-only: report review, rewrite & leader Q&A prep" },
+  { name: "btw-next", usage: "[--new] [focus]", description: "read-only: open 2-4 distinct next exploration directions" },
+  { name: "btw-grill", usage: "[--new] [focus]", description: "read-only: test & strengthen reasoning via follow-up questions" },
+  { name: "btw-leader", usage: "[--new] [focus]", description: "read-only: refine communication for target audience" },
 ] as const;
 export type BtwComposerCommand = (typeof BTW_COMPOSER_COMMANDS)[number];
 
@@ -2290,6 +2369,7 @@ export default function (pi: ExtensionAPI) {
   const { NativeSurface } = loadNativeBackend();
   let pendingThread: BtwDetails[] = [];
   let pendingMode: BtwThreadMode = "contextual";
+  let activePresetRole: BtwPresetCommand | null = null;
   let btwModelOverride: SessionModel | null = null;
   let btwThinkingOverride: SessionThinkingLevel | null = null;
   let transcriptState = createEmptyTranscriptState();
@@ -2941,7 +3021,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     const builtinTools = BTW_TOOLS_BY_MODE[mode];
-    const baseAllowedTools = [...builtinTools, ...(mode === "tangent" ? [] : [BTW_UPDATE_TOOL])];
+    const baseAllowedTools = [...builtinTools, ...(mode === "tangent" ? [] : [BTW_UPDATE_TOOL, BTW_RECALL_LESSONS_TOOL])];
     let childSession: AgentSession | undefined;
     const sessionOptions: CreateAgentSessionOptions = {
       cwd: ctx.cwd,
@@ -2953,7 +3033,7 @@ export default function (pi: ExtensionAPI) {
       // Extension sessions need a live registry for tools registered at startup
       // or later. Read-only / provider-only sessions keep the structural built-in allowlist.
       ...(hasUserExtensions ? { noTools: "builtin" as const } : { tools: baseAllowedTools }),
-      ...(mode === "tangent" ? {} : { customTools: [createMainSessionUpdateTool(ctx)] }),
+      ...(mode === "tangent" ? {} : { customTools: [createMainSessionUpdateTool(ctx), createRecallLessonsTool(ctx)] }),
       resourceLoader: createBtwResourceLoader(
         ctx, () => childSession?.getActiveToolNames() ?? builtinTools, [BTW_SYSTEM_PROMPT], extensionResources,
       ),
@@ -2968,7 +3048,7 @@ export default function (pi: ExtensionAPI) {
         const nativeProviderPath = isolatedProvider?.extensionPath;
         const collectUserExtensionToolNames = () => {
           if (!hasUserExtensions) return [];
-          const builtinNames = new Set(["read", "bash", "edit", "write", "grep", "find", "ls", "powershell", BTW_UPDATE_TOOL]);
+          const builtinNames = new Set(["read", "bash", "edit", "write", "grep", "find", "ls", "powershell", BTW_UPDATE_TOOL, BTW_RECALL_LESSONS_TOOL]);
           const extensionNames = new Set<string>();
           for (const extension of extensionsResult.extensions) {
             if (nativeProviderPath && extension.path === nativeProviderPath) continue;
@@ -3070,6 +3150,59 @@ export default function (pi: ExtensionAPI) {
         return { content: [{ type: "text", text: pending.text }], details: undefined };
       },
     };
+  }
+
+  /** Strictly read-only experience retrieval shared across /btw-next, /btw-grill, and /btw-leader. */
+  function createRecallLessonsTool(ctx: ExtensionCommandContext): ToolDefinition {
+    return {
+      name: BTW_RECALL_LESSONS_TOOL,
+      label: "Recall lessons",
+      description:
+        "Search confirmed local project rules (.pi/rules/), skills (.pi/skills/), and configured Basic Memory notes (strictly read-only) for past lessons relevant to the current question. Returns source, date, and applicability conditions.",
+      promptSnippet: "recall_lessons: read-only search for relevant past rules, skills, and memory lessons",
+      parameters: Type.Object({
+        query: Type.String({ description: "Topic, problem, or keywords to match against past lessons" }),
+        limit: Type.Optional(Type.Number({ description: "Max lessons to return (1-6, default 3)" })),
+      }),
+      execute: async (_toolCallId, params, signal) => {
+        const input = params as { query?: string; limit?: number };
+        const query = typeof input.query === "string" ? input.query.trim() : "";
+        if (!query) {
+          return { content: [{ type: "text", text: "Provide a non-empty query to recall relevant lessons." }], details: undefined };
+        }
+        const lessons = await recallRelevantLessons({
+          cwd: ctx.cwd,
+          query,
+          maxResults: typeof input.limit === "number" ? input.limit : 3,
+          signal,
+        });
+        if (lessons.length === 0) {
+          return { content: [{ type: "text", text: "No closely relevant confirmed lessons found for this query." }], details: { count: 0 } };
+        }
+        return {
+          content: [{ type: "text", text: formatRecalledLessonsBlock(lessons) }],
+          details: { count: lessons.length, sources: lessons.map((l) => l.source) },
+        };
+      },
+    };
+  }
+
+  function extractLatestMainUserText(ctx: ExtensionCommandContext): string {
+    const entries = ctx.sessionManager.getEntries?.() ?? [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i] as { type?: string; message?: { role?: string; content?: unknown } };
+      if (entry?.type !== "message" || entry.message?.role !== "user") continue;
+      const content = entry.message.content;
+      if (typeof content === "string" && content.trim()) return content.trim().slice(0, 300);
+      if (Array.isArray(content)) {
+        const text = content
+          .map((part) => (part && typeof part === "object" && (part as { type?: string }).type === "text" ? String((part as { text?: string }).text ?? "") : ""))
+          .join(" ")
+          .trim();
+        if (text) return text.slice(0, 300);
+      }
+    }
+    return "";
   }
 
   /** Header text: how current the main-session context in this BTW conversation is. */
@@ -3423,9 +3556,19 @@ export default function (pi: ExtensionAPI) {
         }
         await resetThread(ctx, true, "readonly");
       }
+      const previousPreset = activePresetRole;
+      activePresetRole = preset;
       const displayQuestion = formatBtwPresetLabel(preset, focus);
-      const prompt = buildBtwPresetPrompt(preset, focus, { cwd: ctx.cwd });
-      await runBtw(ctx, prompt, save, "readonly", { displayQuestion, forceSync: true });
+      const recallQuery = focus.trim() || extractLatestMainUserText(ctx) || pendingThread.at(-1)?.question || "";
+      const recalledLessons = recallQuery
+        ? await recallRelevantLessons({ cwd: ctx.cwd, query: recallQuery, maxResults: 3 }).catch(() => [])
+        : [];
+      const prompt = buildBtwPresetPrompt(preset, focus, {
+        cwd: ctx.cwd,
+        previousPreset,
+        recalledLessons,
+      });
+      await runBtw(ctx, prompt, save, "readonly", { displayQuestion, forceSync: true, presetRole: preset });
       return true;
     }
 
@@ -3443,6 +3586,7 @@ export default function (pi: ExtensionAPI) {
       if (pendingMode !== "contextual") {
         await resetThread(ctx, true, "contextual");
       }
+      activePresetRole = null;
 
       await runBtw(ctx, question, save, "contextual");
       return true;
@@ -3457,6 +3601,7 @@ export default function (pi: ExtensionAPI) {
       if (pendingMode !== "tangent") {
         await resetThread(ctx, true, "tangent");
       }
+      activePresetRole = null;
 
       if (!question) {
         await openComposer(ctx, "tangent");
@@ -3479,6 +3624,7 @@ export default function (pi: ExtensionAPI) {
       if (pendingMode !== "readonly") {
         await resetThread(ctx, true, "readonly");
       }
+      activePresetRole = null;
 
       if (!question) {
         await openComposer(ctx, "readonly");
@@ -3656,6 +3802,47 @@ export default function (pi: ExtensionAPI) {
       return true;
     }
 
+    if (name === "btw:lesson") {
+      await btwSubmissionQueue;
+      if (pendingThread.length === 0) {
+        notify(ctx, "No BTW thread to extract lesson candidates from.", "warning");
+        return true;
+      }
+      setOverlayStatus("⏳ extracting lesson candidates for /project-env...", ctx);
+      await ensureOverlay(ctx);
+      try {
+        const { thread } = await getBtwHandoffThread();
+        const candidates = await extractLessonCandidatesFromThread(ctx, thread, trimmedArgs);
+        if (candidates.length === 0) {
+          const msg = "No concrete lesson candidates found in this BTW thread.";
+          setOverlayStatus(msg, ctx);
+          notify(ctx, msg, "info");
+          return true;
+        }
+        const payload: BtwLessonHandoffEvent = {
+          cwd: ctx.cwd,
+          source: "btw",
+          presetRole: activePresetRole,
+          createdAt: new Date().toISOString(),
+          candidates,
+        };
+        pi.events.emit(PROJECT_ENV_LESSON_EVENT, payload);
+        const confirmedCount = candidates.filter((c) => c.status === "confirmed").length;
+        const unverifiedCount = candidates.length - confirmedCount;
+        const msg =
+          `Handed ${candidates.length} lesson candidate(s) to /project-env ` +
+          `(${confirmedCount} confirmed, ${unverifiedCount} unverified). ` +
+          `Use /project-env apply to preview & save confirmed items.`;
+        setOverlayStatus(msg, ctx);
+        notify(ctx, msg, "info");
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setOverlayStatus(`Lesson extraction failed: ${msg}`, ctx);
+        notify(ctx, `Lesson extraction failed: ${msg}`, "error");
+      }
+      return true;
+    }
+
     return false;
   }
 
@@ -3709,7 +3896,18 @@ export default function (pi: ExtensionAPI) {
     setOverlayDraft("");
     setOverlayStatus("⏳ streaming...", ctx);
     syncUi(ctx);
-    await runBtw(cmdCtx, question, false, pendingMode);
+    if (pendingMode === "readonly" && activePresetRole) {
+      const followUpPrompt = buildBtwRoleFollowUpPrompt(activePresetRole, question, {
+        cwd: cmdCtx.cwd,
+        includeFullTemplate: !activeBtwSession?.used,
+      });
+      await runBtw(cmdCtx, followUpPrompt, false, pendingMode, {
+        displayQuestion: question,
+        presetRole: activePresetRole,
+      });
+    } else {
+      await runBtw(cmdCtx, question, false, pendingMode);
+    }
   }
 
   async function resetThread(
@@ -3722,6 +3920,7 @@ export default function (pi: ExtensionAPI) {
     await disposeBtwSession();
     pendingThread = [];
     pendingMode = mode;
+    activePresetRole = null;
     transcriptState = createEmptyTranscriptState();
     setOverlayDraft("");
     setOverlayStatus(null, ctx);
@@ -3741,6 +3940,7 @@ export default function (pi: ExtensionAPI) {
     await disposeBtwSession();
     pendingThread = [];
     pendingMode = "contextual";
+    activePresetRole = null;
     btwModelOverride = null;
     btwThinkingOverride = null;
     transcriptState = createEmptyTranscriptState();
@@ -3819,6 +4019,9 @@ export default function (pi: ExtensionAPI) {
       };
 
       pendingThread.push(normalizedDetails);
+      if (pendingMode === "readonly") {
+        activePresetRole = normalizedDetails.presetRole ?? inferBtwPresetRole(normalizedDetails.question);
+      }
       appendPersistedTranscriptTurn(transcriptState, normalizedDetails);
     }
 
@@ -3849,6 +4052,7 @@ export default function (pi: ExtensionAPI) {
     displayQuestion?: string;
     forceSync?: boolean;
     retriedOnDivergence?: boolean;
+    presetRole?: BtwPresetCommand;
   }
 
   async function runBtw(
@@ -4038,6 +4242,7 @@ export default function (pi: ExtensionAPI) {
         thinkingLevel,
         timestamp: Date.now(),
         usage: response.usage,
+        ...(options?.presetRole ? { presetRole: options.presetRole } : {}),
       };
 
       pendingThread.push(details);
@@ -4096,7 +4301,12 @@ export default function (pi: ExtensionAPI) {
     return { thread };
   }
 
-  async function summarizeThread(ctx: ExtensionCommandContext, thread: BtwHandoffExchange[]): Promise<string> {
+  async function runIsolatedSingleTurn(
+    ctx: ExtensionCommandContext,
+    systemPrompt: string,
+    userPrompt: string,
+    label: string,
+  ): Promise<string> {
     const settings = await resolveBtwSettings(ctx, true);
     const model = settings.model;
     if (!model) {
@@ -4120,7 +4330,7 @@ export default function (pi: ExtensionAPI) {
       ...modelRuntimeOptions,
       thinkingLevel: "off",
       tools: [],
-      resourceLoader: createBtwResourceLoader(ctx, [], [BTW_SUMMARIZE_SYSTEM_PROMPT], isolatedProvider?.loader),
+      resourceLoader: createBtwResourceLoader(ctx, [], [systemPrompt], isolatedProvider?.loader),
     };
     const { session } = await createAgentSession(sessionOptions);
     const hasIsolatedProvider = Boolean(isolatedProvider);
@@ -4135,17 +4345,17 @@ export default function (pi: ExtensionAPI) {
           if (isolatedModel) await session.setModel(isolatedModel);
         }
       }
-      await session.prompt(formatThread(thread), { source: "extension" });
+      await session.prompt(userPrompt, { source: "extension" });
 
       const response = getLastAssistantMessage(session);
       if (!response) {
-        throw new Error("BTW summarize finished without a response.");
+        throw new Error(`${label} finished without a response.`);
       }
       if (response.stopReason === "error") {
-        throw new Error(response.errorMessage || "Failed to summarize BTW thread.");
+        throw new Error(response.errorMessage || `${label} failed.`);
       }
       if (response.stopReason === "aborted") {
-        throw new Error("BTW summarize aborted.");
+        throw new Error(`${label} aborted.`);
       }
 
       return extractAnswer(response);
@@ -4153,10 +4363,25 @@ export default function (pi: ExtensionAPI) {
       try {
         await session.abort();
       } catch {
-        // Ignore abort errors during summarize session shutdown.
+        // Ignore abort errors during isolated single-turn session shutdown.
       }
       await disposeChildSession(session, hasIsolatedProvider);
     }
+  }
+
+  async function summarizeThread(ctx: ExtensionCommandContext, thread: BtwHandoffExchange[]): Promise<string> {
+    return runIsolatedSingleTurn(ctx, BTW_SUMMARIZE_SYSTEM_PROMPT, formatThread(thread), "BTW summarize");
+  }
+
+  async function extractLessonCandidatesFromThread(
+    ctx: ExtensionCommandContext,
+    thread: BtwHandoffExchange[],
+    instructions = "",
+  ): Promise<BtwLessonCandidate[]> {
+    const extra = instructions.trim() ? `\n\n用户补充提炼要求：${instructions.trim()}` : "";
+    const prompt = `请从以下 BTW 侧聊记录中提炼教训候选（仅输出 JSON）：\n\n${formatThread(thread)}${extra}`;
+    const raw = await runIsolatedSingleTurn(ctx, BTW_LESSON_EXTRACTION_SYSTEM_PROMPT, prompt, "BTW lesson extraction");
+    return parseLessonCandidatesJson(raw);
   }
 
   /** Main-session card for a BTW handoff: source label, then the body (collapsed to a preview). */
@@ -4293,21 +4518,21 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("btw-next", {
-    description: "In read-only BTW, spot current gaps/blind spots and decide next steps. Add --new for a fresh BTW thread.",
+    description: "In read-only BTW, open 2-4 distinct exploration directions when stuck. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-next", args, ctx);
     },
   });
 
   pi.registerCommand("btw-grill", {
-    description: "In read-only BTW, multi-turn check for logic rigor, carelessness, and ship-readiness. Add --new for a fresh BTW thread.",
+    description: "In read-only BTW, test and strengthen your reasoning via focused follow-up questions. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-grill", args, ctx);
     },
   });
 
   pi.registerCommand("btw-leader", {
-    description: "In read-only BTW, review report clarity, rewrite it cleanly, and anticipate leader questions. Add --new for a fresh BTW thread.",
+    description: "In read-only BTW, improve communication for your target audience while preserving facts and uncertainty. Add --new for a fresh BTW thread.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw-leader", args, ctx);
     },
@@ -4380,6 +4605,13 @@ export default function (pi: ExtensionAPI) {
     description: "Summarize the BTW thread, then inject the summary into the main agent.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw:summarize", args, ctx);
+    },
+  });
+
+  pi.registerCommand("btw:lesson", {
+    description: "Extract structured lesson candidates from the BTW thread and hand them off to /project-env.",
+    handler: async (args, ctx) => {
+      await dispatchBtwCommand("btw:lesson", args, ctx);
     },
   });
 
